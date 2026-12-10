@@ -73,14 +73,18 @@ func Run(ctx context.Context, cfg *Config, golangci *config.Config, reg *registr
 		diags = md
 
 	case ModeFull, ModeFactsOnly:
-		cp, err := typecheck(cfg)
+		cp, err := typecheck(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
 		checked = cp
 		analyzedFiles = cp.goFiles
 		compiled = cp.compiles()
-
+		if filter != nil {
+			for i, f := range cp.files {
+				filter.SeedGeneratedFromAST(cp.goFiles[i], f)
+			}
+		}
 		if !compiled {
 			// A package that does not compile is a result, not an
 			// infrastructure failure: report syntax/type errors as

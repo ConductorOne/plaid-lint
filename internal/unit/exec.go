@@ -134,16 +134,41 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 	exec = func(a *analysis.Analyzer) *action {
 		act := actions[a]
 		act.once.Do(func() {
-			// Execute requirements first (same goroutine; the
-			// parallelism comes from the root fan-out below).
 			inputs := make(map[*analysis.Analyzer]any, len(a.Requires))
-			for _, req := range a.Requires {
+			switch len(a.Requires) {
+			case 0:
+			case 1:
+				req := a.Requires[0]
 				reqAct := exec(req)
 				if reqAct.err != nil {
 					act.err = fmt.Errorf("requirement %s: %w", req.Name, reqAct.err)
 					return
 				}
 				inputs[req] = reqAct.result
+			default:
+				// Fan out independent prerequisites concurrently so
+				// expensive requirements (e.g. buildir, ctrlflow,
+				// inspect) overlap instead of serializing. Run
+				// Requires[0] inline on the current goroutine to avoid
+				// spawning an extra goroutine while this one waits.
+				reqActs := make([]*action, len(a.Requires))
+				var wg sync.WaitGroup
+				wg.Add(len(a.Requires) - 1)
+				for i := 1; i < len(a.Requires); i++ {
+					go func(idx int, r *analysis.Analyzer) {
+						defer wg.Done()
+						reqActs[idx] = exec(r)
+					}(i, a.Requires[i])
+				}
+				reqActs[0] = exec(a.Requires[0])
+				wg.Wait()
+				for i, req := range a.Requires {
+					if reqActs[i].err != nil {
+						act.err = fmt.Errorf("requirement %s: %w", req.Name, reqActs[i].err)
+						return
+					}
+					inputs[req] = reqActs[i].result
+				}
 			}
 			act.result, act.diags, act.err = runOne(cfg, cp, act.entry, inputs, factSet)
 		})

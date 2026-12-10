@@ -493,6 +493,29 @@ func (f *Filter) isGenerated(path string) bool {
 	return gen
 }
 
+// SeedGeneratedFromAST evaluates generated-file markers directly on an
+// already-parsed *ast.File and stores the result in generatedCache,
+// avoiding a redundant disk read + re-parse during filtering. Also
+// overwrites any prior cached verdict for path so long-lived filters
+// (e.g. persistent workers) never serve stale results if a file changes.
+func (f *Filter) SeedGeneratedFromAST(path string, file *ast.File) {
+	if f == nil || path == "" || file == nil || f.generatedMode == config.GeneratedModeDisable {
+		return
+	}
+	if filepath.Base(path) == "go.mod" {
+		return
+	}
+	var gen bool
+	if f.generatedMode == config.GeneratedModeStrict {
+		gen = ast.IsGenerated(file)
+	} else {
+		gen = isGeneratedLax(file)
+	}
+	f.generatedCacheMu.Lock()
+	f.generatedCache[path] = gen
+	f.generatedCacheMu.Unlock()
+}
+
 // detectGenerated parses path's package clause + comments and applies
 // the strict or lax marker rules. Errors degrade to "not generated"
 // (a failed parse means the lint already errored elsewhere; we don't
@@ -524,9 +547,22 @@ func isGeneratedLax(file *ast.File) bool {
 	if file == nil || len(file.Comments) == 0 {
 		return false
 	}
+	// Restrict to top-of-file header comments up to the package clause so
+	// SeedGeneratedFromAST (which receives a full *ast.File) matches
+	// detectGenerated (which parses with parser.PackageClauseOnly).
+	cutoff := file.Package
+	if file.Name != nil && file.Name.End().IsValid() {
+		cutoff = file.Name.End()
+	}
 	var lines []string
 	for _, c := range file.Comments {
+		if cutoff.IsValid() && c.Pos() > cutoff {
+			break
+		}
 		lines = append(lines, strings.TrimSpace(c.Text()))
+	}
+	if len(lines) == 0 {
+		return false
 	}
 	doc := strings.ToLower(strings.Join(lines, "\n"))
 	for _, m := range laxMarkers {

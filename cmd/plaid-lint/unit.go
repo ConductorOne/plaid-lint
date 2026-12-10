@@ -140,8 +140,9 @@ type unitSession struct {
 	// identifies this binary in every key it computes; an empty
 	// toolID disables the cache, because an entry that cannot be
 	// attributed to a specific tool must never be reused.
-	cache  *unitcache.Store
-	toolID string
+	cache       *unitcache.Store
+	toolID      string
+	exportCache *unit.ExportCache
 }
 
 // newUnitSession builds the per-process unit state, opening the
@@ -289,7 +290,8 @@ func unitOnce(ctx context.Context, cfgPath string, sess *unitSession) (int, []st
 		sess.filter = filter
 	}
 
-	res, err := unit.Run(ctx, ucfg, sess.golangci, sess.reg, sess.filter)
+	runCtx := unit.WithExportCache(ctx, sess.exportCache)
+	res, err := unit.Run(runCtx, ucfg, sess.golangci, sess.reg, sess.filter)
 	if err != nil {
 		return exitInternalError, append(msgs, err.Error())
 	}
