@@ -228,3 +228,125 @@ func TestUnit_ExportCacheReuseAcrossImportcfgRuns(t *testing.T) {
 		t.Fatalf("expected ExportCache hit on second Run with same digest, got hits1=%d hits2=%d", hits1, hits2)
 	}
 }
+
+func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
+	dir := t.TempDir()
+	// Build a fake stdlib package ("fakestd") and two consumer packages that
+	// import it across two consecutive worker requests sharing one ExportCache.
+	stdSrc := filepath.Join(dir, "fakestd.go")
+	stdExport := filepath.Join(dir, "fakestd.export")
+	c1Src := filepath.Join(dir, "c1.go")
+	c2Src := filepath.Join(dir, "c2.go")
+	importcfg := filepath.Join(dir, "importcfg")
+
+	if err := os.WriteFile(stdSrc, []byte("package fakestd\n\nfunc Answer() int { return 42 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c1Src, []byte("package c1\n\nimport \"fakestd\"\n\nfunc F() int { return fakestd.Answer() }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c2Src, []byte("package c2\n\nimport \"fakestd\"\n\nfunc G() int { return fakestd.Answer() + 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.NewDefault()
+	cfg.Linters.Default = "none"
+	cfg.Linters.Enable = []string{"ineffassign"}
+	reg, _, err := registry.BuildFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("BuildFromConfig: %v", err)
+	}
+	filter, err := exclusion.NewFilter(cfg, dir, nil)
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+
+	// Export fakestd.
+	stdCfg := &Config{
+		Schema:   SchemaVersion,
+		Analysis: AnalysisConfig{Mode: ModeFactsOnly},
+		Package: PackageConfig{
+			Path:      "fakestd",
+			GoFiles:   []string{stdSrc},
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+			GoVersion: "1.21",
+		},
+		Out: OutConfig{
+			Sarif:  filepath.Join(dir, "std.sarif"),
+			Export: stdExport,
+		},
+	}
+	if _, err := Run(context.Background(), stdCfg, cfg, reg, filter); err != nil {
+		t.Fatalf("fakestd Run: %v", err)
+	}
+	if err := os.WriteFile(importcfg, []byte("packagefile fakestd="+stdExport+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ec := NewExportCache(0)
+	ctx := WithInputDigests(WithExportCache(context.Background(), ec), map[string]string{stdExport: "sha256:std-v1"})
+
+	mkConsumer := func(pkg, src, sarif string) *Config {
+		return &Config{
+			Schema:   SchemaVersion,
+			Analysis: AnalysisConfig{Mode: ModeFull},
+			Module:   ModuleConfig{Path: "example.com/mod"},
+			Package: PackageConfig{
+				Path:      pkg,
+				GoFiles:   []string{src},
+				GOOS:      "linux",
+				GOARCH:    "amd64",
+				GoVersion: "1.21",
+			},
+			Deps: DepsConfig{Importcfg: importcfg},
+			Out:  OutConfig{Sarif: sarif},
+		}
+	}
+
+	// Request 1: cold miss decodes fakestd into stdlibRealm.
+	cp1, err := typecheck(ctx, mkConsumer("example.com/mod/c1", c1Src, filepath.Join(dir, "c1.sarif")))
+	if err != nil {
+		t.Fatalf("typecheck c1: %v", err)
+	}
+	hits1, misses1 := ec.StdlibStats()
+	if misses1 != 1 || hits1 != 0 {
+		t.Fatalf("after request 1: StdlibStats = (%d, %d), want (0, 1)", hits1, misses1)
+	}
+	stdObj1 := cp1.imports["fakestd"].Scope().Lookup("Answer")
+	if pos := cp1.fset.Position(stdObj1.Pos()); filepath.Base(pos.Filename) != "fakestd.go" {
+		t.Fatalf("c1 stdlib position mismatch: %+v", pos)
+	}
+
+	// Request 2: warm hit reuses the exact decoded *types.Package pointer with
+	// valid non-overlapping positions on the fresh FileSet.
+	cp2, err := typecheck(ctx, mkConsumer("example.com/mod/c2", c2Src, filepath.Join(dir, "c2.sarif")))
+	if err != nil {
+		t.Fatalf("typecheck c2: %v", err)
+	}
+	hits2, misses2 := ec.StdlibStats()
+	if hits2 != 1 || misses2 != 1 {
+		t.Fatalf("after request 2: StdlibStats = (%d, %d), want (1, 1)", hits2, misses2)
+	}
+	if cp2.imports["fakestd"] != cp1.imports["fakestd"] {
+		t.Fatalf("expected identical cached *types.Package pointer across requests")
+	}
+	stdObj2 := cp2.imports["fakestd"].Scope().Lookup("Answer")
+	if pos := cp2.fset.Position(stdObj2.Pos()); filepath.Base(pos.Filename) != "fakestd.go" {
+		t.Fatalf("c2 stdlib position mismatch: %+v", pos)
+	}
+	// Verify workspace file positions don't collide with stdlib positions.
+	if pos := cp2.fset.Position(cp2.files[0].Package); filepath.Base(pos.Filename) != "c2.go" {
+		t.Fatalf("c2 workspace position mismatch: %+v", pos)
+	}
+
+	// Request 3: digest change must invalidate the stdlib realm and re-decode.
+	ctxV2 := WithInputDigests(WithExportCache(context.Background(), ec), map[string]string{stdExport: "sha256:std-v2"})
+	cp3, err := typecheck(ctxV2, mkConsumer("example.com/mod/c2", c2Src, filepath.Join(dir, "c2v2.sarif")))
+	if err != nil {
+		t.Fatalf("typecheck c2 v2: %v", err)
+	}
+	if cp3.imports["fakestd"] == cp1.imports["fakestd"] {
+		t.Fatalf("expected fresh *types.Package after stdlib digest change")
+	}
+}
