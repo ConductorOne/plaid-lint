@@ -1864,10 +1864,7 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 			// invariant for tests that pin it (e.g. assertions that
 			// buildir runs exactly once per package even when many
 			// SA*/QF analyzers depend on it).
-			analyzerRunTimesMu.Lock()
-			analyzerRunTimes[analyzer] += time.Since(start)
-			analyzerRunCounts[analyzer]++
-			analyzerRunTimesMu.Unlock()
+			recordAnalyzerRun(analyzer, time.Since(start))
 		}()
 
 		// Block any concurrent gcimporter Scope.Insert while the analyzer reads
@@ -1935,11 +1932,27 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 	return result, summary, nil
 }
 
-var (
-	analyzerRunTimesMu sync.Mutex
-	analyzerRunTimes   = make(map[*analysis.Analyzer]time.Duration)
-	analyzerRunCounts  = make(map[*analysis.Analyzer]int64)
-)
+type analyzerStat struct {
+	durationNS atomic.Int64
+	count      atomic.Int64
+}
+
+// analyzerStatsMap holds per-*analysis.Analyzer atomic duration and call
+// counters. Using sync.Map + atomics eliminates the global mutex that
+// previously contended on every (package, analyzer) completion.
+var analyzerStatsMap sync.Map // *analysis.Analyzer -> *analyzerStat
+
+func recordAnalyzerRun(a *analysis.Analyzer, d time.Duration) {
+	var st *analyzerStat
+	if v, ok := analyzerStatsMap.Load(a); ok {
+		st = v.(*analyzerStat)
+	} else {
+		v, _ = analyzerStatsMap.LoadOrStore(a, &analyzerStat{})
+		st = v.(*analyzerStat)
+	}
+	st.durationNS.Add(d.Nanoseconds())
+	st.count.Add(1)
+}
 
 type LabelDuration struct {
 	Label    string
@@ -1949,13 +1962,16 @@ type LabelDuration struct {
 // AnalyzerRunTimes returns the accumulated time spent in each Analyzer's
 // Run function since process start, in descending order.
 func AnalyzerRunTimes() []LabelDuration {
-	analyzerRunTimesMu.Lock()
-	defer analyzerRunTimesMu.Unlock()
-
-	slice := make([]LabelDuration, 0, len(analyzerRunTimes))
-	for a, t := range analyzerRunTimes {
-		slice = append(slice, LabelDuration{Label: a.Name, Duration: t})
-	}
+	var slice []LabelDuration
+	analyzerStatsMap.Range(func(k, v any) bool {
+		a := k.(*analysis.Analyzer)
+		st := v.(*analyzerStat)
+		slice = append(slice, LabelDuration{
+			Label:    a.Name,
+			Duration: time.Duration(st.durationNS.Load()),
+		})
+		return true
+	})
 	sort.Slice(slice, func(i, j int) bool {
 		return slice[i].Duration > slice[j].Duration
 	})
@@ -1966,34 +1982,28 @@ func AnalyzerRunTimes() []LabelDuration {
 // analyzer's Run body has executed since process start (or since the
 // last ResetAnalyzerRunCounts). Matches by analyzer.Name so callers
 // don't need a pointer to the *analysis.Analyzer.
-//
-// Used by the run-count probe tests to pin the contract "buildir's body
-// runs exactly once per package even when N SA*/QF analyzers depend on
-// it": when caller iterates over N packages with the full SA* set
-// enabled, AnalyzerRunCount("buildir") must equal N. Per-package
-// dedupe inside analysisNode.run.actions (mkAction) is what makes this
-// invariant hold without an explicit IR cache.
 func AnalyzerRunCount(name string) int64 {
-	analyzerRunTimesMu.Lock()
-	defer analyzerRunTimesMu.Unlock()
-	for a, n := range analyzerRunCounts {
-		if a.Name == name {
-			return n
+	var total int64
+	analyzerStatsMap.Range(func(k, v any) bool {
+		if k.(*analysis.Analyzer).Name == name {
+			total += v.(*analyzerStat).count.Load()
 		}
-	}
-	return 0
+		return true
+	})
+	return total
 }
 
 // AnalyzerRunCounts returns a snapshot of every analyzer's cumulative
 // run count, keyed by analyzer.Name. Snapshot only — the returned map
 // is owned by the caller.
 func AnalyzerRunCounts() map[string]int64 {
-	analyzerRunTimesMu.Lock()
-	defer analyzerRunTimesMu.Unlock()
-	out := make(map[string]int64, len(analyzerRunCounts))
-	for a, n := range analyzerRunCounts {
-		out[a.Name] = n
-	}
+	out := make(map[string]int64)
+	analyzerStatsMap.Range(func(k, v any) bool {
+		if n := v.(*analyzerStat).count.Load(); n > 0 {
+			out[k.(*analysis.Analyzer).Name] += n
+		}
+		return true
+	})
 	return out
 }
 
@@ -2001,11 +2011,10 @@ func AnalyzerRunCounts() map[string]int64 {
 // call this between iterations so a count assertion is scoped to one
 // engine.Run.
 func ResetAnalyzerRunCounts() {
-	analyzerRunTimesMu.Lock()
-	defer analyzerRunTimesMu.Unlock()
-	for k := range analyzerRunCounts {
-		delete(analyzerRunCounts, k)
-	}
+	analyzerStatsMap.Range(func(_, v any) bool {
+		v.(*analyzerStat).count.Store(0)
+		return true
+	})
 }
 
 // requiredAnalyzers returns the transitive closure of required analyzers in preorder.
