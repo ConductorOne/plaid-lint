@@ -77,14 +77,22 @@ func installDepOverrides(
 	analyzersBySN := analyzersByStableName(plan)
 
 	for id, mp := range deps {
-		key, ok := lc.keyFor(ctx, mp)
+		parts, ok := lc.keyPartsFor(ctx, mp)
 		if !ok {
 			continue
 		}
-		depKeys[id] = key
-		entry, err := in.L0.Get(key)
+		depKey := l0.ComputeDepKey(parts)
+		depKeys[id] = depKey
+		entry, err := in.L0.Get(depKey)
 		if err != nil || entry == nil {
-			continue
+			// A workspace package previously analyzed as a root also
+			// carries its full Actions fact map under the root key,
+			// unless it was written with dep-override capture disabled
+			// (in which case Actions is empty and cannot supply facts).
+			entry, err = in.L0.Get(l0.ComputeKey(parts))
+			if err != nil || entry == nil || len(entry.Actions) == 0 {
+				continue
+			}
 		}
 		// Translate the gob-decoded Entry.Actions (string-keyed) into
 		// the cache-package's *Analyzer-keyed L0DepEntry. Drop entries

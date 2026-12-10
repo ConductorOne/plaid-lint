@@ -42,6 +42,7 @@ type runPlan struct {
 type analyzerEntry struct {
 	name     string
 	analyzer *analysis.Analyzer
+	settings any
 }
 
 // planFromRegistry walks the Registry.Enabled() set and assigns
@@ -79,6 +80,7 @@ func planFromRegistry(reg *registry.Registry) *runPlan {
 			plan.analyzers = append(plan.analyzers, analyzerEntry{
 				name:     r.Name,
 				analyzer: r.Analyzer,
+				settings: r.Settings,
 			})
 
 		case registry.ShapeSubprocess:

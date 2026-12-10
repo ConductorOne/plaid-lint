@@ -404,3 +404,278 @@ func canonicalForCompare(diags []output.Diagnostic) string {
 
 // Compile-time use of unused imports.
 var _ = errors.New
+
+// TestL0_DepWriteDoesNotPoisonRootLookup verifies that a dep-only L0
+// entry (written with Diagnostics=nil when a package is analyzed only
+// as a dependency) never satisfies a subsequent root lookup for the
+// same package.
+//
+// Concrete scenario: pkg/a imports pkg/b, and pkg/b has both b.go
+// (with a lint finding) and b_test.go. Run 1 (run.tests=true) drops
+// plain pkg/b as a root in favour of "pkg/b [pkg/b.test]", so plain
+// pkg/b is analyzed as a dep of pkg/a and cached as a dep-only L0
+// entry. Run 2 (run.tests=false) analyzes plain pkg/b as a root and
+// must still report the finding in b.go (and populate the root L0
+// entry for Run 3).
+func TestL0_DepWriteDoesNotPoisonRootLookup(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module deppoison\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "a"), 0o755); err != nil {
+		t.Fatalf("mkdir pkg/a: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "b"), 0o755); err != nil {
+		t.Fatalf("mkdir pkg/b: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "b", "b.go"), []byte(`package b
+
+func Val() int {
+	x := 1
+	x = 2
+	return x
+}
+`), 0o600); err != nil {
+		t.Fatalf("write b.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "b", "b_test.go"), []byte(`package b
+
+import "testing"
+
+func TestVal(t *testing.T) {
+	if Val() != 2 {
+		t.Fatal("unexpected")
+	}
+}
+`), 0o600); err != nil {
+		t.Fatalf("write b_test.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "a", "a.go"), []byte(`package a
+
+import "deppoison/pkg/b"
+
+func Use() int { return b.Val() }
+`), 0o600); err != nil {
+		t.Fatalf("write a.go: %v", err)
+	}
+
+	l1 := cachetest.Open(t, filepath.Join(t.TempDir(), "l1"))
+	l2 := cachetest.Open(t, filepath.Join(t.TempDir(), "l2"))
+	l0c, err := l0.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open L0: %v", err)
+	}
+	defer func() { _ = l0c.Close() }()
+
+	runWithTests := func(analyzeTests bool) *RunOutput {
+		t.Helper()
+		cfg := config.NewDefault()
+		cfg.Run.AnalyzeTests = &analyzeTests
+		reg, _, err := registry.Build(cfg)
+		if err != nil {
+			t.Fatalf("registry.Build: %v", err)
+		}
+		out, err := Run(context.Background(), RunInput{
+			Config:    cfg,
+			Registry:  reg,
+			Workspace: subproc.WorkspaceRef{ModuleRoot: dir},
+			L1:        l1,
+			L2:        l2,
+			L0:        l0c,
+		})
+		if err != nil {
+			t.Fatalf("Run(tests=%v): %v", analyzeTests, err)
+		}
+		return out
+	}
+
+	// Run 1: tests=true analyzes plain pkg/b as a dep of pkg/a and writes
+	// a dep-only L0 entry for it.
+	out1 := runWithTests(true)
+	if out1.CacheMetrics.L0 == nil || out1.CacheMetrics.L0.DepWrites == 0 {
+		t.Fatalf("Run 1 (tests=true) wrote 0 dep L0 entries; expected dep write for plain pkg/b")
+	}
+
+	// Run 2: tests=false analyzes plain pkg/b as a root. Must NOT hit the
+	// dep-only entry with Diagnostics=nil — specifically, pkg/b's
+	// ineffassign finding must still be reported and match a fresh uncached
+	// tests=false baseline.
+	out2 := runWithTests(false)
+	foundPkgBIneffassign := false
+	for _, d := range out2.Diagnostics {
+		if d.Linter == "ineffassign" && d.Pos.Filename == "deppoison/pkg/b/b.go" {
+			foundPkgBIneffassign = true
+			break
+		}
+	}
+	if !foundPkgBIneffassign {
+		t.Fatalf("Run 2 (tests=false) missing ineffassign diagnostic for deppoison/pkg/b/b.go — dep-only L0 entry poisoned root lookup (got: %+v)", out2.Diagnostics)
+	}
+
+	// Run 3: repeat tests=false to verify the root L0 entry was stored
+	// (not blocked by first-writer-wins) and replays the same diagnostics.
+	out3 := runWithTests(false)
+	if canonicalForCompare(out3.Diagnostics) != canonicalForCompare(out2.Diagnostics) {
+		t.Fatalf("Run 3 diagnostics diverged from Run 2:\nrun2: %s\nrun3: %s",
+			canonicalForCompare(out2.Diagnostics), canonicalForCompare(out3.Diagnostics))
+	}
+	if out3.CacheMetrics.L0 == nil || out3.CacheMetrics.L0.SkippedPkgs == 0 {
+		t.Fatalf("Run 3 did not hit L0 on root packages (SkippedPkgs=%v)", out3.CacheMetrics.L0)
+	}
+}
+
+// TestL0_CollectClosureMissingDepBlocksCache verifies that a dependency
+// missing from lc.graph causes depHashOf to return ok=false rather than
+// silently omitting the dependency from DepHash.
+func TestL0_CollectClosureMissingDepBlocksCache(t *testing.T) {
+	root := &metadata.Package{
+		ID:            "example/root",
+		PkgPath:       "example/root",
+		DepsByPkgPath: map[metadata.PackagePath]metadata.PackageID{"example/missing": "example/missing"},
+	}
+	lc := &l0Context{
+		graph: map[metadata.PackageID]*metadata.Package{
+			root.ID: root,
+		},
+		sourceHashCache: map[metadata.PackageID][32]byte{
+			root.ID: {1},
+		},
+		depHashCache: map[metadata.PackageID][32]byte{},
+	}
+	if _, ok := lc.depHashOf(context.Background(), root); ok {
+		t.Fatalf("depHashOf returned ok=true despite missing dependency in graph")
+	}
+}
+
+// TestConfigSalt_InvalidatesL0AndL1OnSettingsChange verifies that
+// changing a linter's configuration settings (here gocyclo's
+// min-complexity) invalidates both L0 and L1 so stale diagnostics from
+// the previous threshold are never replayed.
+func TestConfigSalt_InvalidatesL0AndL1OnSettingsChange(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module cfgtest\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	// Complexity of Branchy is 4 (1 base + 3 ifs).
+	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte(`package cfgtest
+
+func Branchy(a, b, c bool) int {
+	n := 0
+	if a {
+		n++
+	}
+	if b {
+		n++
+	}
+	if c {
+		n++
+	}
+	return n
+}
+`), 0o600); err != nil {
+		t.Fatalf("write p.go: %v", err)
+	}
+
+	l1 := cachetest.Open(t, filepath.Join(t.TempDir(), "l1"))
+	l2 := cachetest.Open(t, filepath.Join(t.TempDir(), "l2"))
+	l0c, err := l0.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open L0: %v", err)
+	}
+	defer func() { _ = l0c.Close() }()
+
+	runWithMinComplexity := func(minComplexity int, useL0 bool) *RunOutput {
+		t.Helper()
+		cfg := config.NewDefault()
+		cfg.Linters.Default = "none"
+		cfg.Linters.Enable = []string{"gocyclo"}
+		cfg.Linters.Settings.Gocyclo.MinComplexity = minComplexity
+		reg, _, err := registry.Build(cfg)
+		if err != nil {
+			t.Fatalf("registry.Build: %v", err)
+		}
+		in := RunInput{
+			Config:    cfg,
+			Registry:  reg,
+			Workspace: subproc.WorkspaceRef{ModuleRoot: dir},
+			L1:        l1,
+			L2:        l2,
+		}
+		if useL0 {
+			in.L0 = l0c
+		}
+		out, err := Run(context.Background(), in)
+		if err != nil {
+			t.Fatalf("Run(minComplexity=%d, useL0=%v): %v", minComplexity, useL0, err)
+		}
+		return out
+	}
+
+	// Exercise L1 directly first (L0 disabled): threshold 2 reports Branchy,
+	// threshold 10 must invalidate L1 and report 0 diagnostics.
+	l1Strict := runWithMinComplexity(2, false)
+	if len(l1Strict.Diagnostics) == 0 {
+		t.Fatalf("L1 run with minComplexity=2 reported 0 diagnostics; expected gocyclo finding")
+	}
+	l1Relaxed := runWithMinComplexity(10, false)
+	if len(l1Relaxed.Diagnostics) != 0 {
+		t.Fatalf("L1 run with minComplexity=10 reported %d stale diagnostics: %+v", len(l1Relaxed.Diagnostics), l1Relaxed.Diagnostics)
+	}
+
+	// Exercise L0: threshold 2 caches the finding; threshold 10 must miss
+	// L0 and report 0 diagnostics; threshold 2 again must hit L0 and replay
+	// the finding.
+	l0Strict := runWithMinComplexity(2, true)
+	if len(l0Strict.Diagnostics) == 0 {
+		t.Fatalf("L0 run with minComplexity=2 reported 0 diagnostics; expected gocyclo finding")
+	}
+	l0Relaxed := runWithMinComplexity(10, true)
+	if len(l0Relaxed.Diagnostics) != 0 {
+		t.Fatalf("L0 run with minComplexity=10 reported %d stale diagnostics: %+v", len(l0Relaxed.Diagnostics), l0Relaxed.Diagnostics)
+	}
+	l0StrictWarm := runWithMinComplexity(2, true)
+	if len(l0StrictWarm.Diagnostics) == 0 {
+		t.Fatalf("warm L0 run with minComplexity=2 lost gocyclo finding")
+	}
+	if l0StrictWarm.CacheMetrics.L0 == nil || l0StrictWarm.CacheMetrics.L0.SkippedPkgs == 0 {
+		t.Fatalf("warm L0 run with minComplexity=2 did not hit L0")
+	}
+}
+
+// TestConfigSalt_RunGoInvalidatesSettings verifies that changing run.go
+// (which propagates into json:"-" Go fields on govet/revive/gocritic/
+// paralleltest settings) changes the ConfigSalt produced by
+// runAnalyzerRegistry.
+func TestConfigSalt_RunGoInvalidatesSettings(t *testing.T) {
+	buildOverlay := func(goVer string) (*runPlan, [32]byte) {
+		t.Helper()
+		cfg := config.NewDefault()
+		cfg.Run.Go = goVer
+		cfg.Linters.Default = "none"
+		cfg.Linters.Enable = []string{"revive"}
+		reg, _, err := registry.Build(cfg)
+		if err != nil {
+			t.Fatalf("registry.Build(go=%q): %v", goVer, err)
+		}
+		plan := planFromRegistry(reg)
+		overlay := runAnalyzerRegistry(nil, plan)
+		if len(plan.analyzers) == 0 {
+			t.Fatalf("expected revive analyzer in plan")
+		}
+		d := overlay.Lookup(plan.analyzers[0].analyzer)
+		if d == nil {
+			t.Fatalf("overlay missing descriptor for revive")
+		}
+		return plan, d.ConfigSalt(nil)
+	}
+
+	_, salt121 := buildOverlay("1.21")
+	_, salt123 := buildOverlay("1.23")
+	if salt121 == salt123 {
+		t.Fatalf("revive ConfigSalt did not change across run.go 1.21 -> 1.23")
+	}
+	_, salt123Again := buildOverlay("1.23")
+	if salt123 != salt123Again {
+		t.Fatalf("revive ConfigSalt is non-deterministic for run.go=1.23")
+	}
+}

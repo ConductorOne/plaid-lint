@@ -405,10 +405,10 @@ func runInProcess(ctx context.Context, in RunInput, plan *runPlan) (*runInProces
 	// even when other Runs (or test fixtures) bumped it earlier.
 	overrideHitsStart := cache.L0OverrideHits()
 
+	runReg := runAnalyzerRegistry(in.AnalyzerRegistry, plan)
 	c := cache.New(nil)
-	c.AttachL1(in.L1, resolvedCacheToolVersion(in))
+	c.AttachL1WithRegistry(in.L1, resolvedCacheToolVersion(in), runReg)
 	c.AttachL2(in.L2, resolvedBuildEnv(in), resolvedGoVersion(in), resolvedCacheToolVersion(in))
-
 	opts := settings.DefaultOptions()
 	// Thread `run.tests` into the loader. Nil (= unset) keeps the
 	// default of true, matching golangci-lint v2's behavior; an
@@ -456,7 +456,7 @@ func runInProcess(ctx context.Context, in RunInput, plan *runPlan) (*runInProces
 	// drop the package from the Analyze input set. Miss → keep it in
 	// pkgsToAnalyze. Cache writes happen post-Analyze (only for
 	// packages whose analysis succeeded).
-	pkgsToAnalyze, l0Hits, l0Keys, cachedDiags, lc := splitByL0(ctx, in, plan, inner, analysisRoots)
+	pkgsToAnalyze, l0Hits, l0Keys, cachedDiags, lc := splitByL0(ctx, in, plan, runReg, inner, analysisRoots)
 
 	// Dep-override fast path. When the L0 cache holds entries
 	// for the dep closure of pkgsToAnalyze, install synthetic
@@ -614,6 +614,7 @@ func splitByL0(
 	ctx context.Context,
 	in RunInput,
 	plan *runPlan,
+	reg *analyzers.Registry,
 	inner *cache.Snapshot,
 	pkgs map[metadata.PackageID]*metadata.Package,
 ) (map[metadata.PackageID]*metadata.Package, int, map[metadata.PackageID]clcache.ActionID, []output.Diagnostic, *l0Context) {
@@ -630,7 +631,6 @@ func splitByL0(
 		return pkgsToAnalyze, 0, keys, nil, nil
 	}
 
-	reg := in.AnalyzerRegistry
 	if reg == nil {
 		reg = analyzers.BundledRegistry
 	}
@@ -745,7 +745,7 @@ func computeAllDepKeys(
 	deps := collectDepClosure(lc, roots)
 	out := make(map[metadata.PackageID]clcache.ActionID, len(deps))
 	for id, mp := range deps {
-		k, ok := lc.keyFor(ctx, mp)
+		k, ok := lc.depKeyFor(ctx, mp)
 		if ok {
 			out[id] = k
 		}
@@ -894,6 +894,81 @@ func wrapAnalyzers(plan []analyzerEntry) []*settings.Analyzer {
 		out = append(out, settings.NewAnalyzer(e.analyzer))
 	}
 	return out
+}
+
+// runAnalyzerRegistry returns a per-Run overlay of base (defaulting to
+// analyzers.BundledRegistry) whose ConfigSalt closures incorporate the
+// resolved per-linter Settings from plan. Because both L0
+// (AnalyzerSetHash) and L1 (l1ActionID) call descriptor.ConfigSalt(nil),
+// baking each linter's Settings into the overlay guarantees that
+// editing any linter's configuration invalidates both L0 and L1 without
+// mutating the process-global BundledRegistry.
+func runAnalyzerRegistry(base *analyzers.Registry, plan *runPlan) *analyzers.Registry {
+	if base == nil {
+		base = analyzers.BundledRegistry
+	}
+	if plan == nil || len(plan.analyzers) == 0 {
+		return base
+	}
+	overlay := analyzers.NewOverlay(base)
+	seen := make(map[uintptr]bool, len(plan.analyzers))
+	for _, e := range plan.analyzers {
+		if e.analyzer == nil || e.settings == nil {
+			continue
+		}
+		key := analyzerKey(e.analyzer)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		saltInput := e.settings
+		if goVer := settingsGoVersion(e.settings); goVer != "" {
+			saltInput = struct {
+				Settings any
+				Go       string
+			}{Settings: e.settings, Go: goVer}
+		}
+		salt := analyzers.ConfigSalt(e.analyzer.Name, saltInput)
+		if d := base.Lookup(e.analyzer); d != nil {
+			cp := *d
+			cp.ConfigSalt = func(any) [32]byte { return salt }
+			overlay.Register(&cp)
+		} else {
+			overlay.Register(&analyzers.AnalyzerDescriptor{
+				Analyzer:   e.analyzer,
+				ConfigSalt: func(any) [32]byte { return salt },
+			})
+		}
+	}
+	return overlay
+}
+
+// settingsGoVersion extracts the Go field from linter settings structs
+// that carry `json:"-"` on their Go field (populated by
+// registry.propagateGoVersion from run.go). Folding it into ConfigSalt
+// ensures changing run.go or a per-linter Go override invalidates both
+// L0 and L1.
+func settingsGoVersion(s any) string {
+	switch v := s.(type) {
+	case *config.GovetSettings:
+		if v != nil {
+			return v.Go
+		}
+	case *config.ReviveSettings:
+		if v != nil {
+			return v.Go
+		}
+	case *config.GoCriticSettings:
+		if v != nil {
+			return v.Go
+		}
+	case *config.ParallelTestSettings:
+		if v != nil {
+			return v.Go
+		}
+	}
+	return ""
 }
 
 // resolvedCacheToolVersion returns the configured tool version or

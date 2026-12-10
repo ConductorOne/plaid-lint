@@ -122,3 +122,49 @@ func TestProcessBinaryVersionStable(t *testing.T) {
 		t.Errorf("ProcessBinaryVersion is empty")
 	}
 }
+
+func TestRegistry_NewOverlay(t *testing.T) {
+	a1 := &analysis.Analyzer{Name: "a1"}
+	a2 := &analysis.Analyzer{Name: "a2"}
+	a3 := &analysis.Analyzer{Name: "a3"}
+
+	parent := NewRegistry()
+	parent.Register(&AnalyzerDescriptor{
+		Analyzer:   a1,
+		ConfigSalt: func(any) [32]byte { return [32]byte{1} },
+	})
+	parent.Register(&AnalyzerDescriptor{
+		Analyzer:   a2,
+		ConfigSalt: func(any) [32]byte { return [32]byte{2} },
+	})
+
+	overlay := NewOverlay(parent)
+	overlay.Register(&AnalyzerDescriptor{
+		Analyzer:   a2,
+		ConfigSalt: func(any) [32]byte { return [32]byte{22} },
+	})
+	overlay.Register(&AnalyzerDescriptor{
+		Analyzer:   a3,
+		ConfigSalt: func(any) [32]byte { return [32]byte{3} },
+	})
+
+	if got := overlay.Lookup(a1).ConfigSalt(nil); got != ([32]byte{1}) {
+		t.Errorf("overlay fallback Lookup(a1) = %x, want 01...", got[:1])
+	}
+	if got := overlay.Lookup(a2).ConfigSalt(nil); got != ([32]byte{22}) {
+		t.Errorf("overlay override Lookup(a2) = %x, want 16...", got[:1])
+	}
+	if got := overlay.Lookup(a3).ConfigSalt(nil); got != ([32]byte{3}) {
+		t.Errorf("overlay local Lookup(a3) = %x, want 03...", got[:1])
+	}
+	// Parent must remain unmutated.
+	if got := parent.Lookup(a2).ConfigSalt(nil); got != ([32]byte{2}) {
+		t.Errorf("parent Lookup(a2) mutated to %x, want 02...", got[:1])
+	}
+	if parent.Lookup(a3) != nil {
+		t.Errorf("parent unexpectedly saw overlay-only analyzer a3")
+	}
+	if got := len(overlay.All()); got != 3 {
+		t.Errorf("overlay.All() len = %d, want 3", got)
+	}
+}

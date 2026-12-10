@@ -350,3 +350,15 @@ func TestValidGocacheprogBody(t *testing.T) {
 		t.Fatalf("validGocacheprogBody accepted mismatched body")
 	}
 }
+
+func TestDeriveActionID_IncludesCacheVersion(t *testing.T) {
+	id := ActionID{1, 2, 3, 4}
+	v3 := deriveActionIDForVersion("3", "typecheck", id)
+	v4 := deriveActionIDForVersion("4", "typecheck", id)
+	if v3 == v4 {
+		t.Fatalf("deriveActionIDForVersion collided across CacheVersion bump")
+	}
+	if deriveActionID("typecheck", id) != deriveActionIDForVersion(CacheVersion, "typecheck", id) {
+		t.Fatalf("deriveActionID does not match deriveActionIDForVersion(CacheVersion, ...)")
+	}
+}
