@@ -308,3 +308,19 @@ func TestL0_RoutesPerTier_DefaultLocalLandsOnDisk(t *testing.T) {
 		t.Fatalf("L0 Put did not land at %s under default routing: %v", localPath, err)
 	}
 }
+
+// TestComputeDepKey_DistinctFromComputeKey pins the root/dep keyspace
+// separation: identical KeyParts must produce distinct keys for root
+// entries vs dep-only entries so a dep write can never satisfy a root
+// lookup or block a subsequent root write under first-writer-wins.
+func TestComputeDepKey_DistinctFromComputeKey(t *testing.T) {
+	parts := sampleKey()
+	rootKey := ComputeKey(parts)
+	depKey := ComputeDepKey(parts)
+	if rootKey == depKey {
+		t.Fatalf("ComputeKey and ComputeDepKey collided: %s", rootKey.Hex())
+	}
+	if depKey != ComputeDepKey(parts) {
+		t.Fatalf("ComputeDepKey is non-deterministic")
+	}
+}

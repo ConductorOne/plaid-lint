@@ -93,23 +93,23 @@ func newL0Context(
 	}, nil
 }
 
-// keyFor computes the L0 key for mp. Returns the zero ActionID and
-// false if any required input (e.g. a compiled-go-file) couldn't be
-// hashed — in that case the engine treats this package as a miss and
-// skips L0 caching for it on this run.
-func (lc *l0Context) keyFor(ctx context.Context, mp *metadata.Package) (clcache.ActionID, bool) {
+// keyPartsFor assembles the L0 KeyParts for mp. Returns ok=false if
+// any required input (e.g. a compiled-go-file or missing dep metadata)
+// couldn't be hashed — in that case the engine treats this package as
+// a miss and skips L0 caching for it on this run.
+func (lc *l0Context) keyPartsFor(ctx context.Context, mp *metadata.Package) (l0.KeyParts, bool) {
 	if mp == nil {
-		return clcache.ActionID{}, false
+		return l0.KeyParts{}, false
 	}
 	src, ok := lc.sourceHashOf(ctx, mp)
 	if !ok {
-		return clcache.ActionID{}, false
+		return l0.KeyParts{}, false
 	}
 	dep, ok := lc.depHashOf(ctx, mp)
 	if !ok {
-		return clcache.ActionID{}, false
+		return l0.KeyParts{}, false
 	}
-	parts := l0.KeyParts{
+	return l0.KeyParts{
 		PackageID:        string(mp.ID),
 		PackagePath:      string(mp.PkgPath),
 		SourceHash:       src,
@@ -119,8 +119,25 @@ func (lc *l0Context) keyFor(ctx context.Context, mp *metadata.Package) (clcache.
 		ToolVersion:      lc.toolVersion,
 		BuildEnv:         lc.buildEnv,
 		GoVersion:        lc.goVersion,
+	}, true
+}
+
+// keyFor computes the root L0 key for mp.
+func (lc *l0Context) keyFor(ctx context.Context, mp *metadata.Package) (clcache.ActionID, bool) {
+	parts, ok := lc.keyPartsFor(ctx, mp)
+	if !ok {
+		return clcache.ActionID{}, false
 	}
 	return l0.ComputeKey(parts), true
+}
+
+// depKeyFor computes the dep-only L0 key for mp.
+func (lc *l0Context) depKeyFor(ctx context.Context, mp *metadata.Package) (clcache.ActionID, bool) {
+	parts, ok := lc.keyPartsFor(ctx, mp)
+	if !ok {
+		return clcache.ActionID{}, false
+	}
+	return l0.ComputeDepKey(parts), true
 }
 
 // sourceHashOf returns a deterministic hash over mp's compiled-Go-file
@@ -205,7 +222,9 @@ func (lc *l0Context) collectClosure(
 	for _, depID := range mp.DepsByPkgPath {
 		dep := lc.graph[depID]
 		if dep == nil {
-			continue // missing dep — caller handles via depHashOf
+			// Missing dep metadata — treat as cache-blocker so we
+			// never compute a DepHash that silently omits real inputs.
+			return false
 		}
 		if !lc.collectClosure(ctx, dep, closure, visiting) {
 			return false

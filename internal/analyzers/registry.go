@@ -16,13 +16,24 @@ import (
 // uses the package-level default (BundledRegistry) populated by the
 // init() in bundled.go.
 type Registry struct {
-	mu    sync.RWMutex
-	byPtr map[*analysis.Analyzer]*AnalyzerDescriptor
+	mu     sync.RWMutex
+	parent *Registry
+	byPtr  map[*analysis.Analyzer]*AnalyzerDescriptor
 }
 
 // NewRegistry returns an empty registry.
 func NewRegistry() *Registry {
 	return &Registry{byPtr: make(map[*analysis.Analyzer]*AnalyzerDescriptor)}
+}
+
+// NewOverlay returns a Registry whose Lookup falls back to parent when
+// an analyzer is not registered directly in the overlay. Register calls
+// on the overlay never mutate parent.
+func NewOverlay(parent *Registry) *Registry {
+	return &Registry{
+		parent: parent,
+		byPtr:  make(map[*analysis.Analyzer]*AnalyzerDescriptor),
+	}
 }
 
 // Register adds d to the registry, keyed on d.Analyzer. Replaces any
@@ -59,19 +70,46 @@ func (r *Registry) Lookup(a *analysis.Analyzer) *AnalyzerDescriptor {
 	}
 	r.mu.RLock()
 	d := r.byPtr[a]
+	parent := r.parent
 	r.mu.RUnlock()
-	return d
+	if d != nil {
+		return d
+	}
+	return parent.Lookup(a)
 }
 
 // All returns a snapshot of all registered descriptors. The slice
 // order is unspecified.
 func (r *Registry) All() []*AnalyzerDescriptor {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
-	out := make([]*AnalyzerDescriptor, 0, len(r.byPtr))
-	for _, d := range r.byPtr {
-		out = append(out, d)
+	parent := r.parent
+	local := make(map[*analysis.Analyzer]*AnalyzerDescriptor, len(r.byPtr))
+	for k, v := range r.byPtr {
+		local[k] = v
 	}
 	r.mu.RUnlock()
+
+	if parent == nil {
+		out := make([]*AnalyzerDescriptor, 0, len(local))
+		for _, d := range local {
+			out = append(out, d)
+		}
+		return out
+	}
+
+	parentAll := parent.All()
+	out := make([]*AnalyzerDescriptor, 0, len(parentAll)+len(local))
+	for _, d := range parentAll {
+		if _, overridden := local[d.Analyzer]; !overridden {
+			out = append(out, d)
+		}
+	}
+	for _, d := range local {
+		out = append(out, d)
+	}
 	return out
 }
 

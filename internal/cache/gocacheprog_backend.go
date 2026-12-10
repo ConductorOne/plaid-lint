@@ -96,12 +96,19 @@ func isCacheProgSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-// deriveActionID folds namespace into the action ID. The null byte
-// after namespace prevents the "abc"+"def" vs "ab"+"cdef" collision
-// class an unsalted concat would admit.
+// deriveActionID folds CacheVersion and namespace into the action ID.
+// Folding CacheVersion ensures that a wire-format bump invalidates
+// remote gocacheprog entries in lockstep with local caches. The null
+// bytes prevent prefix/concatenation collisions across fields.
 func deriveActionID(namespace string, id ActionID) [32]byte {
+	return deriveActionIDForVersion(CacheVersion, namespace, id)
+}
+
+func deriveActionIDForVersion(cacheVersion, namespace string, id ActionID) [32]byte {
 	h := sha256.New()
 	h.Write([]byte("plaid-lint/v1/"))
+	h.Write([]byte(cacheVersion))
+	h.Write([]byte{0})
 	h.Write([]byte(namespace))
 	h.Write([]byte{0})
 	h.Write(id[:])

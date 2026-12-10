@@ -68,7 +68,13 @@ import (
 // filtered under a stale suppression config. The bump invalidates them
 // so the first warm run after the upgrade re-filters under the current
 // config.
-const CacheVersion = 4
+//
+// v5: dep-only L0 entries (facts without diagnostics, written by
+// writeDepL0Entries) now live in a separate key domain ("l0/dep/v1")
+// via ComputeDepKey so they can never collide with root entries
+// ("l0/v1") and silently suppress diagnostics when a package analyzed
+// as a dep is later analyzed as a root (e.g. toggling run.tests).
+const CacheVersion = 5
 
 // nsL0 is the backend-namespace string for L0 entries. See package
 // docstring for the on-disk shape.
@@ -122,15 +128,28 @@ type KeyParts struct {
 	GoVersion string
 }
 
-// ComputeKey derives the content-addressed L0 key from parts. The
-// CacheVersion is folded in as the first input so a version bump
-// invalidates all prior entries.
+// ComputeKey derives the content-addressed L0 key for a root package
+// entry (diagnostics + per-analyzer facts). The CacheVersion is folded
+// in as the first input so a version bump invalidates all prior entries.
 func ComputeKey(parts KeyParts) clcache.ActionID {
+	return computeKeyWithDomain("l0/v1", parts)
+}
+
+// ComputeDepKey derives the content-addressed L0 key for a dep-only
+// entry (per-analyzer facts without diagnostics). Using a distinct
+// domain separator guarantees a dep-only entry can never satisfy a
+// root lookup (which would silently drop diagnostics) and cannot block
+// a subsequent root write under first-writer-wins storage.
+func ComputeDepKey(parts KeyParts) clcache.ActionID {
+	return computeKeyWithDomain("l0/dep/v1", parts)
+}
+
+func computeKeyWithDomain(domain string, parts KeyParts) clcache.ActionID {
 	var verBuf [4]byte
 	binary.LittleEndian.PutUint32(verBuf[:], uint32(CacheVersion))
 	return clcache.NewActionID(
 		verBuf[:],
-		[]byte("l0/v1"), // domain separator
+		[]byte(domain),
 		[]byte(parts.PackageID),
 		[]byte(parts.PackagePath),
 		parts.SourceHash[:],
