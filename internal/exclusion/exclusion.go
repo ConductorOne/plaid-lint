@@ -547,9 +547,22 @@ func isGeneratedLax(file *ast.File) bool {
 	if file == nil || len(file.Comments) == 0 {
 		return false
 	}
+	// Restrict to top-of-file header comments up to the package clause so
+	// SeedGeneratedFromAST (which receives a full *ast.File) matches
+	// detectGenerated (which parses with parser.PackageClauseOnly).
+	cutoff := file.Package
+	if file.Name != nil && file.Name.End().IsValid() {
+		cutoff = file.Name.End()
+	}
 	var lines []string
 	for _, c := range file.Comments {
+		if cutoff.IsValid() && c.Pos() > cutoff {
+			break
+		}
 		lines = append(lines, strings.TrimSpace(c.Text()))
+	}
+	if len(lines) == 0 {
+		return false
 	}
 	doc := strings.ToLower(strings.Join(lines, "\n"))
 	for _, m := range laxMarkers {

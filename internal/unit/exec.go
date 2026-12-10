@@ -148,16 +148,19 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 			default:
 				// Fan out independent prerequisites concurrently so
 				// expensive requirements (e.g. buildir, ctrlflow,
-				// inspect) overlap instead of serializing.
+				// inspect) overlap instead of serializing. Run
+				// Requires[0] inline on the current goroutine to avoid
+				// spawning an extra goroutine while this one waits.
 				reqActs := make([]*action, len(a.Requires))
 				var wg sync.WaitGroup
-				wg.Add(len(a.Requires))
-				for i, req := range a.Requires {
+				wg.Add(len(a.Requires) - 1)
+				for i := 1; i < len(a.Requires); i++ {
 					go func(idx int, r *analysis.Analyzer) {
 						defer wg.Done()
 						reqActs[idx] = exec(r)
-					}(i, req)
+					}(i, a.Requires[i])
 				}
+				reqActs[0] = exec(a.Requires[0])
 				wg.Wait()
 				for i, req := range a.Requires {
 					if reqActs[i].err != nil {

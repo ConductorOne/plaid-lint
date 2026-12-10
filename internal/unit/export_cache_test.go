@@ -145,3 +145,86 @@ func TestUnit_ParallelParseAndExportCacheReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestUnit_ExportCacheReuseAcrossImportcfgRuns(t *testing.T) {
+	dir := t.TempDir()
+	depSrc := filepath.Join(dir, "dep.go")
+	mainSrc := filepath.Join(dir, "main.go")
+	depExport := filepath.Join(dir, "dep.export")
+	importcfg := filepath.Join(dir, "importcfg")
+
+	if err := os.WriteFile(depSrc, []byte("package dep\n\nfunc Value() int { return 42 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainSrc, []byte("package main\n\nimport \"example.com/dep\"\n\nfunc Use() int { return dep.Value() }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.NewDefault()
+	cfg.Linters.Default = "none"
+	cfg.Linters.Enable = []string{"ineffassign"}
+	reg, _, err := registry.BuildFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("BuildFromConfig: %v", err)
+	}
+	filter, err := exclusion.NewFilter(cfg, dir, nil)
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+
+	// Produce dep.export via unit.Run.
+	depCfg := &Config{
+		Schema:   SchemaVersion,
+		Analysis: AnalysisConfig{Mode: ModeFactsOnly},
+		Package: PackageConfig{
+			Path:      "example.com/dep",
+			GoFiles:   []string{depSrc},
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+			GoVersion: "1.21",
+		},
+		Out: OutConfig{
+			Sarif:  filepath.Join(dir, "dep.sarif"),
+			Export: depExport,
+		},
+	}
+	if _, err := Run(context.Background(), depCfg, cfg, reg, filter); err != nil {
+		t.Fatalf("dep Run: %v", err)
+	}
+
+	if err := os.WriteFile(importcfg, []byte("packagefile example.com/dep="+depExport+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mainCfg := &Config{
+		Schema:   SchemaVersion,
+		Analysis: AnalysisConfig{Mode: ModeFull},
+		Package: PackageConfig{
+			Path:      "example.com/main",
+			GoFiles:   []string{mainSrc},
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+			GoVersion: "1.21",
+		},
+		Deps: DepsConfig{Importcfg: importcfg},
+		Out:  OutConfig{Sarif: filepath.Join(dir, "main.sarif")},
+	}
+
+	ec := NewExportCache(0)
+	ctx := WithInputDigests(WithExportCache(context.Background(), ec), map[string]string{depExport: "sha256:dep-v1"})
+
+	if _, err := Run(ctx, mainCfg, cfg, reg, filter); err != nil {
+		t.Fatalf("first main Run: %v", err)
+	}
+	hits1, misses1 := ec.Stats()
+	if misses1 == 0 {
+		t.Fatalf("expected >=1 miss on cold ExportCache, got hits=%d misses=%d", hits1, misses1)
+	}
+
+	if _, err := Run(ctx, mainCfg, cfg, reg, filter); err != nil {
+		t.Fatalf("second main Run: %v", err)
+	}
+	hits2, _ := ec.Stats()
+	if hits2 <= hits1 {
+		t.Fatalf("expected ExportCache hit on second Run with same digest, got hits1=%d hits2=%d", hits1, hits2)
+	}
+}
