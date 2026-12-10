@@ -492,15 +492,24 @@ func Use() int { return b.Val() }
 	// Run 1: tests=true analyzes plain pkg/b as a dep of pkg/a and writes
 	// a dep-only L0 entry for it.
 	out1 := runWithTests(true)
-	if len(out1.Diagnostics) == 0 {
-		t.Fatalf("Run 1 (tests=true) produced 0 diagnostics; expected ineffassign in b.go")
+	if out1.CacheMetrics.L0 == nil || out1.CacheMetrics.L0.DepWrites == 0 {
+		t.Fatalf("Run 1 (tests=true) wrote 0 dep L0 entries; expected dep write for plain pkg/b")
 	}
 
 	// Run 2: tests=false analyzes plain pkg/b as a root. Must NOT hit the
-	// dep-only entry with Diagnostics=nil.
+	// dep-only entry with Diagnostics=nil — specifically, pkg/b's
+	// ineffassign finding must still be reported and match a fresh uncached
+	// tests=false baseline.
 	out2 := runWithTests(false)
-	if len(out2.Diagnostics) == 0 {
-		t.Fatalf("Run 2 (tests=false) produced 0 diagnostics — dep-only L0 entry poisoned root lookup")
+	foundPkgBIneffassign := false
+	for _, d := range out2.Diagnostics {
+		if d.Linter == "ineffassign" && d.Pos.Filename == "deppoison/pkg/b/b.go" {
+			foundPkgBIneffassign = true
+			break
+		}
+	}
+	if !foundPkgBIneffassign {
+		t.Fatalf("Run 2 (tests=false) missing ineffassign diagnostic for deppoison/pkg/b/b.go — dep-only L0 entry poisoned root lookup (got: %+v)", out2.Diagnostics)
 	}
 
 	// Run 3: repeat tests=false to verify the root L0 entry was stored
@@ -630,5 +639,43 @@ func Branchy(a, b, c bool) int {
 	}
 	if l0StrictWarm.CacheMetrics.L0 == nil || l0StrictWarm.CacheMetrics.L0.SkippedPkgs == 0 {
 		t.Fatalf("warm L0 run with minComplexity=2 did not hit L0")
+	}
+}
+
+// TestConfigSalt_RunGoInvalidatesSettings verifies that changing run.go
+// (which propagates into json:"-" Go fields on govet/revive/gocritic/
+// paralleltest settings) changes the ConfigSalt produced by
+// runAnalyzerRegistry.
+func TestConfigSalt_RunGoInvalidatesSettings(t *testing.T) {
+	buildOverlay := func(goVer string) (*runPlan, [32]byte) {
+		t.Helper()
+		cfg := config.NewDefault()
+		cfg.Run.Go = goVer
+		cfg.Linters.Default = "none"
+		cfg.Linters.Enable = []string{"revive"}
+		reg, _, err := registry.Build(cfg)
+		if err != nil {
+			t.Fatalf("registry.Build(go=%q): %v", goVer, err)
+		}
+		plan := planFromRegistry(reg)
+		overlay := runAnalyzerRegistry(nil, plan)
+		if len(plan.analyzers) == 0 {
+			t.Fatalf("expected revive analyzer in plan")
+		}
+		d := overlay.Lookup(plan.analyzers[0].analyzer)
+		if d == nil {
+			t.Fatalf("overlay missing descriptor for revive")
+		}
+		return plan, d.ConfigSalt(nil)
+	}
+
+	_, salt121 := buildOverlay("1.21")
+	_, salt123 := buildOverlay("1.23")
+	if salt121 == salt123 {
+		t.Fatalf("revive ConfigSalt did not change across run.go 1.21 -> 1.23")
+	}
+	_, salt123Again := buildOverlay("1.23")
+	if salt123 != salt123Again {
+		t.Fatalf("revive ConfigSalt is non-deterministic for run.go=1.23")
 	}
 }

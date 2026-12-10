@@ -922,7 +922,14 @@ func runAnalyzerRegistry(base *analyzers.Registry, plan *runPlan) *analyzers.Reg
 		}
 		seen[key] = true
 
-		salt := analyzers.ConfigSalt(e.analyzer.Name, e.settings)
+		saltInput := e.settings
+		if goVer := settingsGoVersion(e.settings); goVer != "" {
+			saltInput = struct {
+				Settings any
+				Go       string
+			}{Settings: e.settings, Go: goVer}
+		}
+		salt := analyzers.ConfigSalt(e.analyzer.Name, saltInput)
 		if d := base.Lookup(e.analyzer); d != nil {
 			cp := *d
 			cp.ConfigSalt = func(any) [32]byte { return salt }
@@ -935,6 +942,33 @@ func runAnalyzerRegistry(base *analyzers.Registry, plan *runPlan) *analyzers.Reg
 		}
 	}
 	return overlay
+}
+
+// settingsGoVersion extracts the Go field from linter settings structs
+// that carry `json:"-"` on their Go field (populated by
+// registry.propagateGoVersion from run.go). Folding it into ConfigSalt
+// ensures changing run.go or a per-linter Go override invalidates both
+// L0 and L1.
+func settingsGoVersion(s any) string {
+	switch v := s.(type) {
+	case *config.GovetSettings:
+		if v != nil {
+			return v.Go
+		}
+	case *config.ReviveSettings:
+		if v != nil {
+			return v.Go
+		}
+	case *config.GoCriticSettings:
+		if v != nil {
+			return v.Go
+		}
+	case *config.ParallelTestSettings:
+		if v != nil {
+			return v.Go
+		}
+	}
+	return ""
 }
 
 // resolvedCacheToolVersion returns the configured tool version or

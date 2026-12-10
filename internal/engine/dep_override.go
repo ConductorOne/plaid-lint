@@ -86,9 +86,11 @@ func installDepOverrides(
 		entry, err := in.L0.Get(depKey)
 		if err != nil || entry == nil {
 			// A workspace package previously analyzed as a root also
-			// carries its full Actions fact map under the root key.
+			// carries its full Actions fact map under the root key,
+			// unless it was written with dep-override capture disabled
+			// (in which case Actions is empty and cannot supply facts).
 			entry, err = in.L0.Get(l0.ComputeKey(parts))
-			if err != nil || entry == nil {
+			if err != nil || entry == nil || len(entry.Actions) == 0 {
 				continue
 			}
 		}
