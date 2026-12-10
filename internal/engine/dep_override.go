@@ -6,10 +6,11 @@ package engine
 
 import (
 	"context"
-	"golang.org/x/tools/go/analysis"
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"golang.org/x/tools/go/analysis"
 
 	clcache "github.com/conductorone/plaid-lint/internal/cache"
 	"github.com/conductorone/plaid-lint/internal/gopls/cache"

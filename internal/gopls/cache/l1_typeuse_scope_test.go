@@ -224,12 +224,14 @@ func TestInputDigest_SyntaxOnlyFallsBackWhenLocalKeyUnset(t *testing.T) {
 }
 
 // TestInputDigest_ExportedTypesOnlyDegradesWhenExportsMissing verifies
-// that TypeUseExportedTypesOnly safely degrades to ph.key when a vdep's
+// that TypeUseExportedTypesOnly safely degrades to ph.key when a dep's
 // canonical export digest is unavailable on the batch.
 func TestInputDigest_ExportedTypesOnlyDegradesWhenExportsMissing(t *testing.T) {
-	b := &typeCheckBatch{l1ToolVer: "test"}
+	b := &typeCheckBatch{l1ToolVer: "test", _handles: map[PackageID]*packageHandle{}}
 	act := newFakeAction(t, b, "fake", "example.com/p", 3)
-	addVdep(act, "example.com/dep", 10)
+	dep := addVdep(act, "example.com/dep", 10)
+	act.an.ph.mp.DepsByPkgPath = map[PackagePath]PackageID{"example.com/dep": "example.com/dep"}
+	b._handles["example.com/dep"] = dep.ph
 	setLocalKey(act, 0x55)
 	registerScope(t, act, analyzers.TypeUseExportedTypesOnly)
 
@@ -243,10 +245,12 @@ func TestInputDigest_ExportedTypesOnlyDegradesWhenExportsMissing(t *testing.T) {
 // that TypeUseExportedTypesOnly degrades to FullTypeGraph when export
 // digests are missing.
 func TestDepTypeDigest_ExportedTypesOnlyDegradesWhenExportsMissing(t *testing.T) {
-	b := &typeCheckBatch{l1ToolVer: "test"}
+	b := &typeCheckBatch{l1ToolVer: "test", _handles: map[PackageID]*packageHandle{}}
 
 	actE := newFakeAction(t, b, "fake", "example.com/p", 1)
-	addVdep(actE, "example.com/dep", 10)
+	dep := addVdep(actE, "example.com/dep", 10)
+	actE.an.ph.mp.DepsByPkgPath = map[PackagePath]PackageID{"example.com/dep": "example.com/dep"}
+	b._handles["example.com/dep"] = dep.ph
 	setLocalKey(actE, 0x55)
 	registerScope(t, actE, analyzers.TypeUseExportedTypesOnly)
 	dE := actE.depTypeDigest()
@@ -264,24 +268,27 @@ func TestDepTypeDigest_ExportedTypesOnlyDegradesWhenExportsMissing(t *testing.T)
 
 // TestExportedTypesOnly_BodyEditInvariantAndTransitiveAPISensitive
 // verifies the core TypeUseExportedTypesOnly soundness contract:
-//   - body-only edits (vdep ph.key changes, canonical export bytes unchanged)
+//   - body-only edits (dep ph.key changes, canonical export bytes unchanged)
 //     preserve both inputDigest (ph.localKey) and depTypeDigest -> L1 hit.
-//   - exported API edits on a direct OR transitive dep change depTypeDigest -> L1 miss.
+//   - exported API edits on a direct OR transitive dep change depTypeDigest -> L1 miss,
+//     even after releaseAggressive clears analysisNode.succs.
 func TestExportedTypesOnly_BodyEditInvariantAndTransitiveAPISensitive(t *testing.T) {
-	b := &typeCheckBatch{l1ToolVer: "test"}
+	b := &typeCheckBatch{l1ToolVer: "test", _handles: map[PackageID]*packageHandle{}}
 	act := newFakeAction(t, b, "exported_only", "example.com/root", 1)
 	setLocalKey(act, 0x42)
 	registerScope(t, act, analyzers.TypeUseExportedTypesOnly)
 
 	mid := addVdep(act, "example.com/mid", 10)
-	leaf := &analysisNode{
-		batch: b,
-		ph: &packageHandle{
-			mp:  &metadata.Package{ID: "example.com/leaf", PkgPath: "example.com/leaf"},
-			key: file.Hash{20},
-		},
+	leafPH := &packageHandle{
+		mp:  &metadata.Package{ID: "example.com/leaf", PkgPath: "example.com/leaf"},
+		key: file.Hash{20},
 	}
-	mid.succs = map[PackageID]*analysisNode{"example.com/leaf": leaf}
+	act.an.ph.mp.DepsByPkgPath = map[PackagePath]PackageID{"example.com/mid": "example.com/mid"}
+	mid.ph.mp.DepsByPkgPath = map[PackagePath]PackageID{"example.com/leaf": "example.com/leaf"}
+	b._handles["example.com/mid"] = mid.ph
+	b._handles["example.com/leaf"] = leafPH
+	// Simulate releaseAggressive having nil'd analysisNode.succs already.
+	mid.succs = nil
 
 	b.recordExportDigest("example.com/mid", []byte("mid-export-v1"))
 	b.recordExportDigest("example.com/leaf", []byte("leaf-export-v1"))
@@ -293,14 +300,15 @@ func TestExportedTypesOnly_BodyEditInvariantAndTransitiveAPISensitive(t *testing
 
 	// Simulate body-only edit in leaf: ph.key changes on leaf and mid,
 	// but canonical export blobs are unchanged -> digest MUST stay identical.
-	leaf.ph.key = file.Hash{99}
+	leafPH.key = file.Hash{99}
 	mid.ph.key = file.Hash{88}
 	if d2 := act.depTypeDigest(); d2 != d1 {
 		t.Fatalf("body-only edit flipped TypeUseExportedTypesOnly depTypeDigest: %x vs %x", d1, d2)
 	}
 
 	// Simulate exported API edit in transitive leaf: export blob changes ->
-	// digest MUST flip even though mid's shallow export blob did not change.
+	// digest MUST flip even though mid's shallow export blob did not change
+	// and mid.succs is nil.
 	b.recordExportDigest("example.com/leaf", []byte("leaf-export-v2"))
 	if d3 := act.depTypeDigest(); d3 == d1 {
 		t.Fatalf("transitive exported API edit did not invalidate TypeUseExportedTypesOnly depTypeDigest")

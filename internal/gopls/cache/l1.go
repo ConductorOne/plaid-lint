@@ -195,41 +195,49 @@ type pkgExportDigest struct {
 }
 
 // transitiveExportDigests collects the canonical IExportShallow digest
-// for every transitive dependency reachable from act.vdeps, sorted by
-// PackageID. Returns ok=false if any reachable dependency does not have
-// a recorded export digest on the batch (in which case callers degrade
-// safely to TypeUseFullTypeGraph).
+// for every transitive dependency reachable from act.an.ph.mp.DepsByPkgPath,
+// sorted by PackageID. Returns ok=false if any reachable dependency is
+// missing from the batch handle table or does not have a recorded export
+// digest (in which case callers degrade safely to TypeUseFullTypeGraph).
 //
+// Walking the immutable metadata graph (DepsByPkgPath + typeCheckBatch._handles)
+// rather than analysisNode.succs avoids both truncation and data races with
+// releaseAggressive, which nils an.succs once a node's consumers finish.
 // Walking transitively is required for soundness because L2 uses shallow
 // export data: a direct dependency's shallow blob references transitive
 // types by objectpath without embedding their definitions, so a
 // transitive exported type change must also invalidate the L1 key.
 func (act *action) transitiveExportDigests() ([]pkgExportDigest, bool) {
 	b := act.an.batch
-	if b == nil {
+	if b == nil || act.an.ph == nil || act.an.ph.mp == nil {
 		return nil, false
 	}
-	if len(act.vdeps) == 0 {
+	rootDeps := act.an.ph.mp.DepsByPkgPath
+	if len(rootDeps) == 0 {
 		return nil, true
 	}
-	visited := make(map[PackageID]*analysisNode, len(act.vdeps))
-	var walk func(vdeps map[PackageID]*analysisNode) bool
-	walk = func(vdeps map[PackageID]*analysisNode) bool {
-		for id, dep := range vdeps {
+	visited := make(map[PackageID]struct{}, len(rootDeps))
+	var walk func(deps map[PackagePath]PackageID) bool
+	walk = func(deps map[PackagePath]PackageID) bool {
+		for pkgPath, id := range deps {
+			if pkgPath == "unsafe" || id == "unsafe" {
+				continue
+			}
 			if _, seen := visited[id]; seen {
 				continue
 			}
-			if dep == nil {
+			visited[id] = struct{}{}
+			ph := b.getHandle(id)
+			if ph == nil || ph.mp == nil {
 				return false
 			}
-			visited[id] = dep
-			if !walk(dep.succs) {
+			if !walk(ph.mp.DepsByPkgPath) {
 				return false
 			}
 		}
 		return true
 	}
-	if !walk(act.vdeps) {
+	if !walk(rootDeps) {
 		return nil, false
 	}
 	out := make([]pkgExportDigest, 0, len(visited))
@@ -243,7 +251,6 @@ func (act *action) transitiveExportDigests() ([]pkgExportDigest, bool) {
 	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
 	return out, true
 }
-
 func (act *action) depTypeDigest() [32]byte {
 	scope := act.depTypeUseScope()
 	h := sha256.New()
@@ -288,10 +295,7 @@ func writeFullTypeGraphDepDigest(h interface{ Write([]byte) (int, error) }, vdep
 	}
 }
 
-func (act *action) isSyntaxOnly() bool {
-	return act.depTypeUseScope() == analyzers.TypeUseSyntaxOnly
-}
-
+// depTypeUseScope returns the effective TypeUseScope for act's analyzer.
 func (act *action) depTypeUseScope() analyzers.TypeUseScope {
 	d := act.descriptor()
 	if d == nil {

@@ -1886,18 +1886,14 @@ func (act *action) exec(ctx context.Context) (any, *actionSummary, error) {
 		if analyzer.Name == "buildir" {
 			defer acquireBuildirSlot()()
 		}
-		if act.isSyntaxOnly() {
-			result, err = pass.Analyzer.Run(pass)
+		runRTok := typesyncmu.RLock()
+		if analyzer.Name == "buildir" && sharedBuildirEnabledFlag {
+			wb := getOrCreateWorkspaceBuildir(act.an.batch)
+			result, err = wb.runShared(pass)
 		} else {
-			runRTok := typesyncmu.RLock()
-			if analyzer.Name == "buildir" && sharedBuildirEnabledFlag {
-				wb := getOrCreateWorkspaceBuildir(act.an.batch)
-				result, err = wb.runShared(pass)
-			} else {
-				result, err = pass.Analyzer.Run(pass)
-			}
-			typesyncmu.RUnlock(runRTok)
+			result, err = pass.Analyzer.Run(pass)
 		}
+		typesyncmu.RUnlock(runRTok)
 	}()
 	if err != nil {
 		return nil, nil, err
