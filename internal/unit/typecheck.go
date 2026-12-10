@@ -7,6 +7,7 @@ package unit
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -17,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -64,12 +66,13 @@ type exportDataImporter struct {
 	// stdlibDir optionally resolves import paths absent from paths:
 	// <stdlibDir>/<goos>_<goarch>/<importpath>.a — the layout of
 	// rules_go's compiled stdlib tree (and a classic GOPATH/pkg).
-	stdlibDir string
-	platform  string // "<goos>_<goarch>"
+	stdlibDir    string
+	platform     string // "<goos>_<goarch>"
+	exportCache  *ExportCache
+	inputDigests map[string]string
 
 	mu      sync.Mutex
 	imports map[string]*types.Package
-
 	// infraErrs collects failures reading or decoding files the
 	// importcfg DECLARED. Those are broken action inputs (a wiring
 	// bug, a corrupt artifact), not properties of the source under
@@ -101,7 +104,7 @@ func (imp *exportDataImporter) Import(path string) (*types.Package, error) {
 	if !ok {
 		return nil, fmt.Errorf("package %q not named by importcfg", path)
 	}
-	pkg, err := readExportFile(imp.fset, imp.imports, path, file)
+	pkg, err := readExportFileCached(imp.fset, imp.imports, path, file, imp.exportCache, imp.inputDigests)
 	if err != nil {
 		imp.infraErrs = append(imp.infraErrs, err)
 		return nil, err
@@ -121,6 +124,34 @@ func (imp *exportDataImporter) Import(path string) (*types.Package, error) {
 // directly. Neither raw format can begin with an archive or object
 // header, so the sniff is unambiguous.
 func readExportFile(fset *token.FileSet, imports map[string]*types.Package, path, file string) (*types.Package, error) {
+	return readExportFileCached(fset, imports, path, file, nil, nil)
+}
+
+func readExportFileCached(fset *token.FileSet, imports map[string]*types.Package, path, file string, cache *ExportCache, digests map[string]string) (*types.Package, error) {
+	var digest string
+	if len(digests) > 0 {
+		digest = digests[file]
+	}
+	if cache != nil {
+		if blob, size, mtime, hit := cache.get(file, digest); hit {
+			pkg, err := gcexportdata.Read(bytes.NewReader(blob), fset, imports, path)
+			if err != nil {
+				return nil, fmt.Errorf("decode export data for %q (%s): %w", path, file, err)
+			}
+			return pkg, nil
+		} else {
+			blob, err := readRawExportBytes(path, file)
+			if err != nil {
+				return nil, err
+			}
+			cache.put(file, digest, size, mtime, blob)
+			pkg, err := gcexportdata.Read(bytes.NewReader(blob), fset, imports, path)
+			if err != nil {
+				return nil, fmt.Errorf("decode export data for %q (%s): %w", path, file, err)
+			}
+			return pkg, nil
+		}
+	}
 	f, err := os.Open(file)
 	if err != nil {
 		return nil, fmt.Errorf("open export data for %q: %w", path, err)
@@ -141,6 +172,27 @@ func readExportFile(fset *token.FileSet, imports map[string]*types.Package, path
 	return pkg, nil
 }
 
+func readRawExportBytes(path, file string) ([]byte, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, fmt.Errorf("open export data for %q: %w", path, err)
+	}
+	defer f.Close()
+	br := bufio.NewReader(f)
+	var r io.Reader = br
+	if head, _ := br.Peek(len(objectHeader)); isCompilerOutput(head) {
+		r, err = gcexportdata.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("export data for %q (%s): %w", path, file, err)
+		}
+	}
+	blob, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("read export data for %q (%s): %w", path, file, err)
+	}
+	return blob, nil
+}
+
 const (
 	archiveHeader = "!<arch>\n"
 	objectHeader  = "go object "
@@ -156,7 +208,7 @@ func isCompilerOutput(head []byte) bool {
 // Parse and type errors are collected, not returned: a package that
 // fails to compile is a valid analysis subject (typecheck findings)
 // — only infrastructure problems (unreadable files) are errors.
-func typecheck(cfg *Config) (*checkedPackage, error) {
+func typecheck(ctx context.Context, cfg *Config) (*checkedPackage, error) {
 	fset := token.NewFileSet()
 	cp := &checkedPackage{fset: fset}
 
@@ -172,7 +224,13 @@ func typecheck(cfg *Config) (*checkedPackage, error) {
 	}
 	cp.ignoredFiles = ignored
 
-	for _, name := range srcs {
+	type parsedFile struct {
+		f        *ast.File
+		parseErr error
+		infraErr error
+	}
+	parsed := make([]parsedFile, len(srcs))
+	parseOne := func(i int, name string) {
 		// ParseComments: nolint directives and several analyzers need
 		// them. No SkipObjectResolution: some analyzers still consult
 		// ast.Object scopes.
@@ -183,11 +241,52 @@ func typecheck(cfg *Config) (*checkedPackage, error) {
 				// no partial AST: distinguish I/O problems
 				// (infrastructure) from syntax errors (findings).
 				if _, statErr := os.Stat(name); statErr != nil {
-					return nil, fmt.Errorf("unit: source %s: %w", name, statErr)
+					parsed[i].infraErr = fmt.Errorf("unit: source %s: %w", name, statErr)
+					return
 				}
 			}
-			cp.parseErrs = append(cp.parseErrs, err)
-			if f == nil {
+			parsed[i].parseErr = err
+		}
+		parsed[i].f = f
+	}
+	if len(srcs) <= 1 {
+		for i, name := range srcs {
+			parseOne(i, name)
+		}
+	} else {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(srcs) {
+			workers = len(srcs)
+		}
+		jobs := make(chan int, len(srcs))
+		for i := range srcs {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					parseOne(i, srcs[i])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for i, name := range srcs {
+		pf := parsed[i]
+		if pf.infraErr != nil {
+			return nil, pf.infraErr
+		}
+		if pf.parseErr != nil {
+			cp.parseErrs = append(cp.parseErrs, pf.parseErr)
+			if pf.f == nil {
 				continue
 			}
 		}
@@ -196,8 +295,8 @@ func typecheck(cfg *Config) (*checkedPackage, error) {
 		// internal and external test packages, and each archive keeps
 		// only the files whose package clause matches its side of the
 		// _test suffix split.
-		if f.Name != nil {
-			isTestPkg := strings.HasSuffix(f.Name.Name, "_test")
+		if pf.f.Name != nil {
+			isTestPkg := strings.HasSuffix(pf.f.Name.Name, "_test")
 			switch cfg.Package.TestFilter {
 			case "only":
 				if !isTestPkg {
@@ -209,10 +308,9 @@ func typecheck(cfg *Config) (*checkedPackage, error) {
 				}
 			}
 		}
-		cp.files = append(cp.files, f)
+		cp.files = append(cp.files, pf.f)
 		cp.goFiles = append(cp.goFiles, name)
 	}
-
 	paths := map[string]string{}
 	if cfg.Deps.Importcfg != "" {
 		var err error
@@ -221,12 +319,15 @@ func typecheck(cfg *Config) (*checkedPackage, error) {
 			return nil, err
 		}
 	}
+	exportCache, inputDigests := exportCacheFromContext(ctx)
 	imp := &exportDataImporter{
-		fset:      fset,
-		paths:     paths,
-		stdlibDir: cfg.Deps.StdlibDir,
-		platform:  cfg.Package.GOOS + "_" + cfg.Package.GOARCH,
-		imports:   make(map[string]*types.Package),
+		fset:         fset,
+		paths:        paths,
+		stdlibDir:    cfg.Deps.StdlibDir,
+		platform:     cfg.Package.GOOS + "_" + cfg.Package.GOARCH,
+		exportCache:  exportCache,
+		inputDigests: inputDigests,
+		imports:      make(map[string]*types.Package),
 	}
 	cp.imports = imp.imports
 

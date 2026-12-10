@@ -14,6 +14,8 @@ import (
 	"runtime/debug"
 	"runtime/metrics"
 	"strings"
+
+	"github.com/conductorone/plaid-lint/internal/unit"
 )
 
 // Bazel persistent-worker JSON protocol (one JSON object per line;
@@ -145,10 +147,12 @@ func retainedHeapBytes() uint64 {
 // unitWorkerLoop is the testable core of runUnitWorker. A nil release
 // keeps every request's heap until the runtime returns it on its own.
 func unitWorkerLoop(in io.Reader, out io.Writer, sess *unitSession, release *heapReleaser) int {
+	if sess != nil && sess.exportCache == nil {
+		sess.exportCache = unit.NewExportCache(0)
+	}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 256*1024), 16*1024*1024)
 	enc := json.NewEncoder(out)
-
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -186,7 +190,17 @@ func unitWorkerLoop(in io.Reader, out io.Writer, sess *unitSession, release *hea
 		if err != nil {
 			code, msgs = exitCLIError, []string{err.Error()}
 		} else {
-			code, msgs = unitOnce(context.Background(), cfgPath, sess)
+			reqCtx := context.Background()
+			if len(req.Inputs) > 0 {
+				digests := make(map[string]string, len(req.Inputs))
+				for _, inp := range req.Inputs {
+					if inp.Path != "" && inp.Digest != "" {
+						digests[inp.Path] = inp.Digest
+					}
+				}
+				reqCtx = unit.WithInputDigests(reqCtx, digests)
+			}
+			code, msgs = unitOnce(reqCtx, cfgPath, sess)
 		}
 		resp := workResponse{
 			ExitCode:  int32(code),

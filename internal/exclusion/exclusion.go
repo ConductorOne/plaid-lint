@@ -493,6 +493,29 @@ func (f *Filter) isGenerated(path string) bool {
 	return gen
 }
 
+// SeedGeneratedFromAST evaluates generated-file markers directly on an
+// already-parsed *ast.File and stores the result in generatedCache,
+// avoiding a redundant disk read + re-parse during filtering. Also
+// overwrites any prior cached verdict for path so long-lived filters
+// (e.g. persistent workers) never serve stale results if a file changes.
+func (f *Filter) SeedGeneratedFromAST(path string, file *ast.File) {
+	if f == nil || path == "" || file == nil || f.generatedMode == config.GeneratedModeDisable {
+		return
+	}
+	if filepath.Base(path) == "go.mod" {
+		return
+	}
+	var gen bool
+	if f.generatedMode == config.GeneratedModeStrict {
+		gen = ast.IsGenerated(file)
+	} else {
+		gen = isGeneratedLax(file)
+	}
+	f.generatedCacheMu.Lock()
+	f.generatedCache[path] = gen
+	f.generatedCacheMu.Unlock()
+}
+
 // detectGenerated parses path's package clause + comments and applies
 // the strict or lax marker rules. Errors degrade to "not generated"
 // (a failed parse means the lint already errored elsewhere; we don't
