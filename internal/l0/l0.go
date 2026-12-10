@@ -74,7 +74,11 @@ import (
 // via ComputeDepKey so they can never collide with root entries
 // ("l0/v1") and silently suppress diagnostics when a package analyzed
 // as a dep is later analyzed as a root (e.g. toggling run.tests).
-const CacheVersion = 5
+//
+// v6: L0 entries are now framed with magic ("PLL0"), format version,
+// embedded ActionID, a deterministic sorted Actions slice (replacing
+// non-deterministic map gob order), and a trailing SHA-256 checksum.
+const CacheVersion = 6
 
 // nsL0 is the backend-namespace string for L0 entries. See package
 // docstring for the on-disk shape.
@@ -317,25 +321,93 @@ type ActionFacts struct {
 	Err       string
 }
 
-// encodeEntry deterministically gob-encodes e for backend storage.
-// Above-seam pure transform: the backend sees opaque bytes.
-func encodeEntry(e *Entry) ([]byte, error) {
+var l0EnvelopeMagic = [4]byte{'P', 'L', 'L', '0'}
+
+type wireActionFacts struct {
+	Name  string
+	Facts ActionFacts
+}
+
+type wireEntry struct {
+	PackageID   string
+	Diagnostics []output.Diagnostic
+	Actions     []wireActionFacts // sorted by Name for deterministic encoding
+	HasActions  bool
+	Compiles    bool
+}
+
+// encodeEntry deterministically encodes e for backend storage:
+//
+//	magic(4) | version(1) | key(32) | gob(wireEntry) | sha256(32)
+//
+// Actions is flattened into a Name-sorted slice before gob encoding so
+// Go's randomized map iteration order never produces non-deterministic
+// bytes. Embedding the key and a trailing SHA-256 rejects misfiled,
+// truncated, or bit-rotted entries on read.
+func encodeEntry(id clcache.ActionID, e *Entry) ([]byte, error) {
+	we := wireEntry{
+		PackageID:   e.PackageID,
+		Diagnostics: e.Diagnostics,
+		HasActions:  e.Actions != nil,
+		Compiles:    e.Compiles,
+	}
+	if len(e.Actions) > 0 {
+		we.Actions = make([]wireActionFacts, 0, len(e.Actions))
+		for k, v := range e.Actions {
+			we.Actions = append(we.Actions, wireActionFacts{Name: k, Facts: v})
+		}
+		sort.Slice(we.Actions, func(i, j int) bool { return we.Actions[i].Name < we.Actions[j].Name })
+	}
 	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	if err := enc.Encode(e); err != nil {
+	buf.Write(l0EnvelopeMagic[:])
+	buf.WriteByte(byte(CacheVersion))
+	buf.Write(id[:])
+	if err := gob.NewEncoder(&buf).Encode(&we); err != nil {
 		return nil, err
 	}
+	sum := sha256.Sum256(buf.Bytes())
+	buf.Write(sum[:])
 	return buf.Bytes(), nil
 }
 
-// decodeEntry is the inverse of encodeEntry.
-func decodeEntry(data []byte) (*Entry, error) {
-	var e Entry
-	dec := gob.NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(&e); err != nil {
+// decodeEntry is the inverse of encodeEntry, verifying magic, version,
+// trailing SHA-256 checksum, and embedded ActionID before decoding.
+func decodeEntry(expectedID clcache.ActionID, data []byte) (*Entry, error) {
+	const hdrLen = 4 + 1 + sha256.Size
+	if len(data) < hdrLen+sha256.Size {
+		return nil, errors.New("truncated L0 entry")
+	}
+	body := data[:len(data)-sha256.Size]
+	gotSum := data[len(data)-sha256.Size:]
+	wantSum := sha256.Sum256(body)
+	if !bytes.Equal(gotSum, wantSum[:]) {
+		return nil, errors.New("L0 entry checksum mismatch")
+	}
+	if !bytes.Equal(body[:4], l0EnvelopeMagic[:]) {
+		return nil, fmt.Errorf("bad L0 envelope magic: %q", body[:4])
+	}
+	if body[4] != byte(CacheVersion) {
+		return nil, fmt.Errorf("L0 envelope version mismatch: want %d, got %d", CacheVersion, body[4])
+	}
+	if !bytes.Equal(body[5:hdrLen], expectedID[:]) {
+		return nil, errors.New("L0 entry key mismatch")
+	}
+	var we wireEntry
+	if err := gob.NewDecoder(bytes.NewReader(body[hdrLen:])).Decode(&we); err != nil {
 		return nil, err
 	}
-	return &e, nil
+	e := &Entry{
+		PackageID:   we.PackageID,
+		Diagnostics: we.Diagnostics,
+		Compiles:    we.Compiles,
+	}
+	if we.HasActions || len(we.Actions) > 0 {
+		e.Actions = make(map[string]ActionFacts, len(we.Actions))
+		for _, af := range we.Actions {
+			e.Actions[af.Name] = af.Facts
+		}
+	}
+	return e, nil
 }
 
 // Get reads and decodes the L0 entry for id. Returns an error wrapping
@@ -351,7 +423,7 @@ func (c *Cache) Get(id clcache.ActionID) (*Entry, error) {
 		}
 		return nil, err
 	}
-	e, err := decodeEntry(data)
+	e, err := decodeEntry(id, data)
 	if err != nil {
 		c.metrics.Errors.Add(1)
 		return nil, fmt.Errorf("L0 decode %s: %w", id.Hex(), err)
@@ -366,7 +438,7 @@ func (c *Cache) Put(id clcache.ActionID, e *Entry) error {
 	if e == nil {
 		return errors.New("L0 Put: nil entry")
 	}
-	body, err := encodeEntry(e)
+	body, err := encodeEntry(id, e)
 	if err != nil {
 		c.metrics.Errors.Add(1)
 		return fmt.Errorf("L0 encode %s: %w", id.Hex(), err)

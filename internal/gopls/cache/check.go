@@ -830,6 +830,11 @@ func (b *typeCheckBatch) l2StoreWithFiles(ph *packageHandle, pkg *types.Package,
 	// O_TRUNC-avoidance check) for the L1-adjacent typecheck cache.
 	headerID := b.l2ActionID(ph)
 	if b.l2.HasL2(headerID) {
+		if _, ok := b.exportDigestFor(ph.mp.ID); !ok {
+			if existing, err := b.l2.ReadL2(headerID); err == nil && existing != nil {
+				b.recordExportDigest(ph.mp.ID, existing.ExportData)
+			}
+		}
 		if b.l2Metrics != nil {
 			b.l2Metrics.skipped.Add(1)
 		}

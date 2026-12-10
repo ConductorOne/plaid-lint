@@ -91,12 +91,12 @@ const (
 	TypeUseSyntaxOnly TypeUseScope = 1
 	// TypeUseExportedTypesOnly declares the analyzer reads dep types
 	// only through their EXPORTED API surface — equivalent to
-	// gcexportdata. The L1 DepTypeDigest hashes only the exported-API
-	// digest of each vdep. Edits to dep internals (function bodies,
-	// unexported types) do not invalidate. This requires a separate
-	// per-vdep exported-API hash; not implemented in this dispatch —
-	// reserved for follow-up. Descriptors that opt in here will be
-	// treated as TypeUseFullTypeGraph until the digest is wired.
+	// gcexportdata. The L1 InputDigest uses ph.localKey and
+	// DepTypeDigest hashes the canonical IExportShallow digests of the
+	// transitive dependency closure. Edits to dep internals (function
+	// bodies, unexported types) do not invalidate; if any reachable dep
+	// lacks a recorded export digest, L1 degrades safely to
+	// TypeUseFullTypeGraph.
 	TypeUseExportedTypesOnly TypeUseScope = 2
 )
 

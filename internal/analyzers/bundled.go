@@ -63,12 +63,14 @@ func BundledDescriptors() []*AnalyzerDescriptor {
 			KeyInputs:    []KeyInput{KeyInputAllPackageSource},
 			ConfigSalt:   noConfigSalt("assign"),
 			CacheVersion: 1,
+			TypeUseScope: TypeUseExportedTypesOnly,
 		},
 		{
 			Analyzer:     nilfunc.Analyzer,
 			KeyInputs:    []KeyInput{KeyInputAllPackageSource},
 			ConfigSalt:   noConfigSalt("nilfunc"),
 			CacheVersion: 1,
+			TypeUseScope: TypeUseExportedTypesOnly,
 		},
 		{
 			Analyzer:     nilness.Analyzer,
@@ -90,6 +92,7 @@ func BundledDescriptors() []*AnalyzerDescriptor {
 			KeyInputs:    []KeyInput{KeyInputAllPackageSource},
 			ConfigSalt:   configSaltOf("unusedresult"),
 			CacheVersion: 1,
+			TypeUseScope: TypeUseExportedTypesOnly,
 		},
 
 		// W7 newly wired analyzers.
@@ -98,6 +101,7 @@ func BundledDescriptors() []*AnalyzerDescriptor {
 			KeyInputs:    []KeyInput{KeyInputAllPackageSource},
 			ConfigSalt:   configSaltOf("errcheck"),
 			CacheVersion: 1,
+			TypeUseScope: TypeUseExportedTypesOnly,
 		},
 		{
 			// ineffassign is purely syntactic: its Run body reads only

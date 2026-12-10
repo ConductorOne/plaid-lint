@@ -267,15 +267,10 @@ func (f *Filter) ConfigDigest() [32]byte {
 	for _, k := range scKeys {
 		writeStr(k)
 	}
-	writeStr("target-dirs")
-	for _, td := range f.targetDirs {
-		writeStr(td.dir)
-		if td.recursive {
-			writeStr("recursive")
-		} else {
-			writeStr("flat")
-		}
-	}
+	// targetDirs is intentionally excluded: L0 is keyed per package and
+	// root vs. dep entries are isolated by key domain, so excluding
+	// targetDirs lets narrowed runs (e.g. `./pkg/foo`) reuse L0 entries
+	// populated by full-repo runs (`./...`).
 	writeStr("uniq-by-line")
 	if f.uniqByLine {
 		writeStr("true")

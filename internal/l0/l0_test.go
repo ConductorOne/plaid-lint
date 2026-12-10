@@ -5,6 +5,7 @@
 package l0
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -322,5 +323,56 @@ func TestComputeDepKey_DistinctFromComputeKey(t *testing.T) {
 	}
 	if depKey != ComputeDepKey(parts) {
 		t.Fatalf("ComputeDepKey is non-deterministic")
+	}
+}
+
+func TestL0_DeterministicEncodingAndIntegrity(t *testing.T) {
+	id := ComputeKey(sampleKey())
+	otherID := ComputeDepKey(sampleKey())
+	e := &Entry{
+		PackageID: "example.com/pkg",
+		Compiles:  true,
+		Actions: map[string]ActionFacts{
+			"zeta":  {Facts: []byte("z"), FactsHash: [32]byte{1}},
+			"alpha": {Facts: []byte("a"), FactsHash: [32]byte{2}},
+			"mid":   {Facts: []byte("m"), FactsHash: [32]byte{3}},
+			"beta":  {Facts: []byte("b"), FactsHash: [32]byte{4}},
+		},
+	}
+
+	first, err := encodeEntry(id, e)
+	if err != nil {
+		t.Fatalf("encodeEntry: %v", err)
+	}
+	// Repeated encodings with a multi-key map must be byte-identical.
+	for i := range 20 {
+		got, err := encodeEntry(id, e)
+		if err != nil {
+			t.Fatalf("encodeEntry #%d: %v", i, err)
+		}
+		if !bytes.Equal(got, first) {
+			t.Fatalf("encodeEntry #%d produced non-deterministic bytes", i)
+		}
+	}
+
+	// Round-trip under the matching key succeeds.
+	dec, err := decodeEntry(id, first)
+	if err != nil {
+		t.Fatalf("decodeEntry: %v", err)
+	}
+	if len(dec.Actions) != len(e.Actions) || dec.PackageID != e.PackageID {
+		t.Fatalf("decoded entry mismatch: got %+v", dec)
+	}
+
+	// Misfiled entry (wrong expected key) must be rejected.
+	if _, err := decodeEntry(otherID, first); err == nil {
+		t.Fatalf("decodeEntry accepted entry under wrong ActionID")
+	}
+
+	// Single-bit flip in payload or checksum must be rejected.
+	corrupt := append([]byte(nil), first...)
+	corrupt[len(corrupt)/2] ^= 0x01
+	if _, err := decodeEntry(id, corrupt); err == nil {
+		t.Fatalf("decodeEntry accepted bit-flipped entry")
 	}
 }

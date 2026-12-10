@@ -36,7 +36,8 @@ import (
 //
 // Version 2 (W5, 2026-05-17): adds L2Entry.FileSetSnapshot section.
 // Version 3 (W7, 2026-05-17): adds L1Entry.Result section.
-const CacheVersion = "3"
+// Version 4: appends a trailing 32-byte SHA-256 integrity checksum to envelopes.
+const CacheVersion = "4"
 
 // DefaultGCThreshold is the default mtime-based pruning horizon.
 // Entries with time.Since(mtime) > DefaultGCThreshold are removed by GC.
