@@ -152,6 +152,12 @@ type typeCheckBatch struct {
 	// release calls from multiple enqueue goroutines.
 	l0OverridesReleased sync.Map // PackageID → struct{}
 
+	// exportDigests records sha256(canonical IExportShallow bytes) per
+	// PackageID as L2 reads or writes export blobs during the batch.
+	// Consulted by L1's TypeUseExportedTypesOnly scope so body-only edits
+	// in upstream packages don't invalidate downstream L1 entries.
+	exportDigests sync.Map // PackageID → [32]byte
+
 	// onNodeAnalyzed is the post-analysis callback installed by
 	// the engine. Invoked in enqueue after each node's summary is set
 	// and before decrefPreds() may free it. Nil disables the callback.
@@ -682,10 +688,34 @@ func (b *typeCheckBatch) tryL2Lookup(ctx context.Context, ph *packageHandle) (*t
 		// because L2 is an opportunistic optimization.
 		return nil, false
 	}
+	b.recordExportDigest(ph.mp.ID, entry.ExportData)
 	if b.l2Metrics != nil {
 		b.l2Metrics.hits.Add(1)
 	}
 	return pkg, true
+}
+
+// recordExportDigest stores sha256(exportData) for id so
+// TypeUseExportedTypesOnly L1 actions can key off canonical exported
+// APIs rather than transitive source hashes.
+func (b *typeCheckBatch) recordExportDigest(id PackageID, exportData []byte) {
+	if b == nil || len(exportData) == 0 {
+		return
+	}
+	b.exportDigests.Store(id, sha256Hash(exportData))
+}
+
+// exportDigestFor returns the canonical IExportShallow digest for id,
+// if recorded during this batch.
+func (b *typeCheckBatch) exportDigestFor(id PackageID) ([32]byte, bool) {
+	if b == nil {
+		return [32]byte{}, false
+	}
+	v, ok := b.exportDigests.Load(id)
+	if !ok {
+		return [32]byte{}, false
+	}
+	return v.([32]byte), true
 }
 
 // l2GetPackagesCallback builds a gcimporter.GetPackagesFunc that
@@ -824,6 +854,7 @@ func (b *typeCheckBatch) l2StoreWithFiles(ph *packageHandle, pkg *types.Package,
 		}
 		return
 	}
+	b.recordExportDigest(ph.mp.ID, exportData)
 	uriPkg, _ := b.l1CanonicalMaps()
 	perPkgFset := canonicalizeFileSet(perPackageFileSet(files), uriPkg)
 	fsetData, err := clcache.EncodeFileSet(perPkgFset)

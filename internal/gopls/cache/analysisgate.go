@@ -83,8 +83,6 @@ func newAnalysisGate(workerCap, maxInFlight int, fallthroughT time.Duration) *an
 // returned release MUST be called exactly once when the per-package
 // work returns. err is non-nil only when ctx is canceled.
 func (g *analysisGate) acquire(ctx context.Context, pkg metadata.PackageID) (release func(), err error) {
-	start := time.Now()
-
 	g.mu.Lock()
 
 	if ctx.Err() != nil {
@@ -92,8 +90,37 @@ func (g *analysisGate) acquire(ctx context.Context, pkg metadata.PackageID) (rel
 		return nil, ctx.Err()
 	}
 
-	// Cancellation watcher: wake the cond if ctx is canceled while we
-	// wait. Same shape as scheduler.budgetGate.acquire.
+	// Fast path: admit immediately without allocating a channel or
+	// spawning a cancellation-watcher goroutine when uncontended.
+	if g.workers < g.workerCap {
+		switch {
+		case g.maxInFlight == 0:
+			g.workers++
+			g.inFlight[pkg]++
+			g.stats.newPkgAdmits.Add(1)
+			g.updatePeakLocked()
+			g.mu.Unlock()
+			return g.releaseFn(pkg), nil
+		case g.inFlight[pkg] > 0:
+			g.workers++
+			g.inFlight[pkg]++
+			g.stats.clusterAdmits.Add(1)
+			g.updatePeakLocked()
+			g.mu.Unlock()
+			return g.releaseFn(pkg), nil
+		case len(g.inFlight) < g.maxInFlight:
+			g.workers++
+			g.inFlight[pkg]++
+			g.stats.newPkgAdmits.Add(1)
+			g.updatePeakLocked()
+			g.mu.Unlock()
+			return g.releaseFn(pkg), nil
+		}
+	}
+
+	start := time.Now()
+
+	// Contended path: start cancellation watcher to wake cond on ctx cancel.
 	cancelDone := make(chan struct{})
 	if ctx.Done() != nil {
 		go func() {
@@ -190,7 +217,6 @@ func (g *analysisGate) acquire(ctx context.Context, pkg metadata.PackageID) (rel
 		if g.fallthroughT > 0 {
 			remaining := g.fallthroughT - time.Since(start)
 			if remaining > 0 {
-				timerDone := make(chan struct{})
 				timer := time.AfterFunc(remaining, func() {
 					g.mu.Lock()
 					g.cond.Broadcast()
@@ -200,7 +226,6 @@ func (g *analysisGate) acquire(ctx context.Context, pkg metadata.PackageID) (rel
 				// before returning.
 				g.cond.Wait()
 				timer.Stop()
-				close(timerDone)
 				continue
 			}
 		}

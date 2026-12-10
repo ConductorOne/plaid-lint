@@ -649,6 +649,13 @@ func splitByL0(
 		return pkgsToAnalyze, 0, keys, nil, nil
 	}
 
+	type lookupItem struct {
+		id    metadata.PackageID
+		mp    *metadata.Package
+		key   clcache.ActionID
+		entry *l0.Entry
+	}
+	items := make([]lookupItem, 0, len(pkgs))
 	for id, mp := range pkgs {
 		key, ok := lc.keyFor(ctx, mp)
 		if !ok {
@@ -656,15 +663,59 @@ func splitByL0(
 			continue
 		}
 		keys[id] = key
-		entry, err := in.L0.Get(key)
-		if err != nil || entry == nil {
-			pkgsToAnalyze[id] = mp
+		items = append(items, lookupItem{id: id, mp: mp, key: key})
+	}
+	if len(items) == 1 {
+		if entry, err := in.L0.Get(items[0].key); err == nil && entry != nil {
+			items[0].entry = entry
+		}
+	} else if len(items) > 1 {
+		workers := l0IOWorkers(len(items))
+		jobs := make(chan int, len(items))
+		for i := range items {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if entry, err := in.L0.Get(items[i].key); err == nil && entry != nil {
+						items[i].entry = entry
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	for _, it := range items {
+		if it.entry == nil {
+			pkgsToAnalyze[it.id] = it.mp
 			continue
 		}
 		hits++
-		cached = append(cached, entry.Diagnostics...)
+		cached = append(cached, it.entry.Diagnostics...)
 	}
 	return pkgsToAnalyze, hits, keys, cached, lc
+}
+
+// l0IOWorkers chooses a bounded worker count for parallel L0 Get/Put
+// fan-out. Bounded at 32 so remote gocacheprog helpers and local disk
+// don't get flooded by thousands of simultaneous goroutines.
+func l0IOWorkers(n int) int {
+	w := max(runtime.GOMAXPROCS(0)*2, 8)
+	if w > 32 {
+		w = 32
+	}
+	if w > n {
+		w = n
+	}
+	if w < 1 {
+		return 1
+	}
+	return w
 }
 
 // invokeAnalyze routes the Analyze call through the optional
@@ -703,6 +754,11 @@ func writeL0Entries(
 	if len(pkgsAnalyzed) == 0 {
 		return
 	}
+	type writeItem struct {
+		key   clcache.ActionID
+		entry *l0.Entry
+	}
+	items := make([]writeItem, 0, len(pkgsAnalyzed))
 	for id := range pkgsAnalyzed {
 		key, ok := keys[id]
 		if !ok {
@@ -729,8 +785,32 @@ func writeL0Entries(
 				}
 			}
 		}
-		_ = cacheL0.Put(key, entry)
+		items = append(items, writeItem{key: key, entry: entry})
 	}
+	if len(items) == 0 {
+		return
+	}
+	if len(items) == 1 {
+		_ = cacheL0.Put(items[0].key, items[0].entry)
+		return
+	}
+	workers := l0IOWorkers(len(items))
+	jobs := make(chan int, len(items))
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				_ = cacheL0.Put(items[i].key, items[i].entry)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // computeAllDepKeys derives the L0 key for every dep in the closure of

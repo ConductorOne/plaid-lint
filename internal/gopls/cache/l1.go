@@ -171,74 +171,127 @@ func (act *action) depFactsDigest() [32]byte {
 // inputs.viewType, both already folded into localPackageKey.
 func (act *action) inputDigest() [32]byte {
 	ph := act.an.ph
-	if act.depTypeUseScope() == analyzers.TypeUseSyntaxOnly {
-		// Defensive: if localKey is unset (e.g. test scaffolds that
-		// build a packageHandle without going through the check
-		// pipeline), fall back to ph.key so the digest is still
-		// well-defined. Production paths always populate localKey
-		// before L1 derivation runs.
+	switch act.depTypeUseScope() {
+	case analyzers.TypeUseSyntaxOnly:
 		if ph.localKey != (file.Hash{}) {
 			return ph.localKey
+		}
+	case analyzers.TypeUseExportedTypesOnly:
+		// Use ph.localKey when every transitive dep's canonical export
+		// digest is available (so depTypeDigest carries the complete
+		// exported-API closure). Otherwise degrade safely to ph.key.
+		if ph.localKey != (file.Hash{}) {
+			if _, ok := act.transitiveExportDigests(); ok {
+				return ph.localKey
+			}
 		}
 	}
 	return ph.key
 }
 
-// depTypeDigest returns the per-action dep-type-use digest folded
-// into the L1 action ID. The shape depends on the analyzer's
-// descriptor TypeUseScope:
+type pkgExportDigest struct {
+	id     string
+	digest [32]byte
+}
+
+// transitiveExportDigests collects the canonical IExportShallow digest
+// for every transitive dependency reachable from act.vdeps, sorted by
+// PackageID. Returns ok=false if any reachable dependency does not have
+// a recorded export digest on the batch (in which case callers degrade
+// safely to TypeUseFullTypeGraph).
 //
-//   - TypeUseFullTypeGraph (default, unregistered analyzers): hash
-//     every vdep's ph.key, sorted by vdepID. The prior behavior. Any
-//     transitive dep change invalidates the L1 entry.
-//   - TypeUseSyntaxOnly: a domain-tagged constant. The analyzer does
-//     not read dep types, so the digest must not depend on vdeps;
-//     only the package-local InputDigest (ph.key) keys the entry.
-//     Cascade-edits to dep internals leave the digest unchanged →
-//     L1 hits.
-//   - TypeUseExportedTypesOnly: per-vdep exported-API hash. Not yet
-//     wired (would need a separate per-vdep exported-symbol digest);
-//     currently falls back to TypeUseFullTypeGraph. A follow-up.
-//
-// The "domain-tagged" preamble (the leading scope byte) ensures
-// SyntaxOnly digests never collide with FullTypeGraph digests on
-// the empty-vdep edge case, so accidentally toggling an analyzer's
-// scope at the same engine version invalidates rather than hits.
+// Walking transitively is required for soundness because L2 uses shallow
+// export data: a direct dependency's shallow blob references transitive
+// types by objectpath without embedding their definitions, so a
+// transitive exported type change must also invalidate the L1 key.
+func (act *action) transitiveExportDigests() ([]pkgExportDigest, bool) {
+	b := act.an.batch
+	if b == nil {
+		return nil, false
+	}
+	if len(act.vdeps) == 0 {
+		return nil, true
+	}
+	visited := make(map[PackageID]*analysisNode, len(act.vdeps))
+	var walk func(vdeps map[PackageID]*analysisNode) bool
+	walk = func(vdeps map[PackageID]*analysisNode) bool {
+		for id, dep := range vdeps {
+			if _, seen := visited[id]; seen {
+				continue
+			}
+			if dep == nil {
+				return false
+			}
+			visited[id] = dep
+			if !walk(dep.succs) {
+				return false
+			}
+		}
+		return true
+	}
+	if !walk(act.vdeps) {
+		return nil, false
+	}
+	out := make([]pkgExportDigest, 0, len(visited))
+	for id := range visited {
+		d, ok := b.exportDigestFor(id)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, pkgExportDigest{id: string(id), digest: d})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	return out, true
+}
+
 func (act *action) depTypeDigest() [32]byte {
 	scope := act.depTypeUseScope()
 	h := sha256.New()
-	// Domain tag: scope byte so SyntaxOnly's empty body and
-	// FullTypeGraph's empty-vdep body produce distinct digests.
-	_, _ = h.Write([]byte{byte(scope)})
 	switch scope {
 	case analyzers.TypeUseSyntaxOnly:
-		// Constant per scope tag; no vdep contributions.
+		_, _ = h.Write([]byte{byte(scope)})
+	case analyzers.TypeUseExportedTypesOnly:
+		if digests, ok := act.transitiveExportDigests(); ok && act.an.ph.localKey != (file.Hash{}) {
+			_, _ = h.Write([]byte{byte(analyzers.TypeUseExportedTypesOnly)})
+			for _, item := range digests {
+				fmt.Fprintf(h, "%s\n", item.id)
+				_, _ = h.Write(item.digest[:])
+			}
+			var out [32]byte
+			copy(out[:], h.Sum(nil))
+			return out
+		}
+		// Missing export digest(s) or unset localKey: degrade safely to
+		// TypeUseFullTypeGraph with the FullTypeGraph domain tag so
+		// fallback keys share the FullTypeGraph keyspace cleanly.
+		_, _ = h.Write([]byte{byte(analyzers.TypeUseFullTypeGraph)})
+		writeFullTypeGraphDepDigest(h, act.vdeps)
 	default:
-		// TypeUseFullTypeGraph and TypeUseExportedTypesOnly (until
-		// the latter is wired) fall through to the prior path.
-		var ids []string
-		for id := range act.vdeps {
-			ids = append(ids, string(id))
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			vdep := act.vdeps[PackageID(id)]
-			fmt.Fprintf(h, "%s\n", id)
-			_, _ = h.Write(vdep.ph.key[:])
-		}
+		_, _ = h.Write([]byte{byte(analyzers.TypeUseFullTypeGraph)})
+		writeFullTypeGraphDepDigest(h, act.vdeps)
 	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
 }
 
-// depTypeUseScope returns the effective TypeUseScope for act's
-// analyzer. Unregistered analyzers, or descriptors that don't set the
-// field, get TypeUseFullTypeGraph — the conservative default that
-// preserves the prior behavior. TypeUseExportedTypesOnly is not yet
-// wired and silently degrades to TypeUseFullTypeGraph; the descriptor-
-// level opt-in is harmless until the per-vdep exported-API digest is
-// implemented.
+func writeFullTypeGraphDepDigest(h interface{ Write([]byte) (int, error) }, vdeps map[PackageID]*analysisNode) {
+	var ids []string
+	for id := range vdeps {
+		ids = append(ids, string(id))
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		vdep := vdeps[PackageID(id)]
+		fmt.Fprintf(h, "%s\n", id)
+		_, _ = h.Write(vdep.ph.key[:])
+	}
+}
+
+func (act *action) isSyntaxOnly() bool {
+	return act.depTypeUseScope() == analyzers.TypeUseSyntaxOnly
+}
+
 func (act *action) depTypeUseScope() analyzers.TypeUseScope {
 	d := act.descriptor()
 	if d == nil {
@@ -248,8 +301,7 @@ func (act *action) depTypeUseScope() analyzers.TypeUseScope {
 	case analyzers.TypeUseSyntaxOnly:
 		return analyzers.TypeUseSyntaxOnly
 	case analyzers.TypeUseExportedTypesOnly:
-		// Not yet wired. Degrade safely.
-		return analyzers.TypeUseFullTypeGraph
+		return analyzers.TypeUseExportedTypesOnly
 	default:
 		return analyzers.TypeUseFullTypeGraph
 	}
