@@ -68,14 +68,16 @@ type exportDataImporter struct {
 	// rules_go's compiled stdlib tree (and a classic GOPATH/pkg).
 	stdlibDir    string
 	platform     string // "<goos>_<goarch>"
-	modulePath   string
-	pkgPath      string
 	exportCache  *ExportCache
 	stdlibRealm  *stdlibRealm
+	seededStdlib map[string]bool
+	countedHits  map[string]bool
 	inputDigests map[string]string
 
 	mu      sync.Mutex
 	imports map[string]*types.Package
+
+	// infraErrs collects failures reading or decoding files the
 	// importcfg DECLARED. Those are broken action inputs (a wiring
 	// bug, a corrupt artifact), not properties of the source under
 	// analysis — they must fail the action rather than surface as
@@ -94,7 +96,11 @@ func (imp *exportDataImporter) Import(path string) (*types.Package, error) {
 	imp.mu.Lock()
 	defer imp.mu.Unlock()
 	if pkg, ok := imp.imports[path]; ok && pkg.Complete() {
-		if imp.stdlibRealm != nil && isStdlibImport(path, imp.modulePath, imp.pkgPath) {
+		if imp.seededStdlib[path] && !imp.countedHits[path] {
+			if imp.countedHits == nil {
+				imp.countedHits = make(map[string]bool)
+			}
+			imp.countedHits[path] = true
 			imp.exportCache.mu.Lock()
 			imp.exportCache.stdlibHits++
 			imp.exportCache.mu.Unlock()
@@ -102,16 +108,18 @@ func (imp *exportDataImporter) Import(path string) (*types.Package, error) {
 		return pkg, nil
 	}
 	file, ok := imp.paths[path]
+	resolvedFromStdlib := false
 	if !ok && imp.stdlibDir != "" {
 		candidate := filepath.Join(imp.stdlibDir, imp.platform, filepath.FromSlash(path)+".a")
 		if _, err := os.Stat(candidate); err == nil {
 			file, ok = candidate, true
+			resolvedFromStdlib = true
 		}
 	}
 	if !ok {
 		return nil, fmt.Errorf("package %q not named by importcfg", path)
 	}
-	if imp.stdlibRealm != nil && isStdlibImport(path, imp.modulePath, imp.pkgPath) {
+	if resolvedFromStdlib && imp.stdlibRealm != nil {
 		pkg, err := imp.stdlibRealm.importStdlib(imp.exportCache, imp.fset, imp.imports, path, file, imp.inputDigests)
 		if err != nil {
 			imp.infraErrs = append(imp.infraErrs, err)
@@ -129,7 +137,6 @@ func (imp *exportDataImporter) Import(path string) (*types.Package, error) {
 	return pkg, nil
 }
 
-// readExportFile decodes the export data in file for import path
 // path, memoizing through imports.
 //
 // Two encodings are accepted, told apart by their leading bytes:
@@ -230,7 +237,7 @@ func typecheck(ctx context.Context, cfg *Config) (*checkedPackage, error) {
 	exportCache, inputDigests := exportCacheFromContext(ctx)
 	platform := cfg.Package.GOOS + "_" + cfg.Package.GOARCH
 	var realm *stdlibRealm
-	if exportCache != nil {
+	if exportCache != nil && cfg.Deps.StdlibDir != "" {
 		realm = exportCache.stdlibRealmFor(platform, cfg.Deps.StdlibDir, cfg.Package.GoVersion)
 		// Reserve [1, stdlibReserveBase) for worker-cached stdlib *token.File
 		// entries added via AddExistingFiles so workspace source positions
@@ -346,23 +353,22 @@ func typecheck(ctx context.Context, cfg *Config) (*checkedPackage, error) {
 		}
 	}
 	imports := make(map[string]*types.Package)
+	var seededStdlib map[string]bool
 	if realm != nil {
-		realm.seedRequest(fset, imports, paths, inputDigests)
+		seededStdlib = realm.seedRequest(fset, imports, inputDigests)
 	}
 	imp := &exportDataImporter{
 		fset:         fset,
 		paths:        paths,
 		stdlibDir:    cfg.Deps.StdlibDir,
 		platform:     platform,
-		modulePath:   cfg.Module.Path,
-		pkgPath:      cfg.Package.Path,
 		exportCache:  exportCache,
 		stdlibRealm:  realm,
+		seededStdlib: seededStdlib,
 		inputDigests: inputDigests,
 		imports:      imports,
 	}
 	cp.imports = imp.imports
-
 	sizes := types.SizesFor("gc", cfg.Package.GOARCH)
 	if sizes == nil {
 		return nil, fmt.Errorf("unit: unknown GOARCH %q", cfg.Package.GOARCH)

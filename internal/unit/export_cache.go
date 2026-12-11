@@ -12,20 +12,10 @@ import (
 	"go/token"
 	"go/types"
 	"os"
-	"strings"
+	"path/filepath"
 	"sync"
 
 	"golang.org/x/tools/go/gcexportdata"
-)
-
-// stdlibReserveBase reserves token.Pos range [1, stdlibReserveBase) on
-// per-request FileSets for worker-cached stdlib *token.File entries
-// added via FileSet.AddExistingFiles. Workspace source files start
-// strictly above stdlibReserveBase, so stdlib and workspace positions
-// never overlap even as new stdlib packages are decoded lazily.
-const (
-	stdlibReserveBase = 1 << 27                   // 128 MiB of Pos space
-	stdlibMaxBase     = stdlibReserveBase - 4<<20 // 4 MiB headroom before fallback
 )
 
 // DefaultExportCacheBytes is the default memory cap for a worker's
@@ -35,16 +25,15 @@ const (
 // Bazel worker requests without threatening host memory budgets.
 const DefaultExportCacheBytes = 128 << 20
 
-// ExportCache is a bounded, concurrency-safe in-memory LRU cache of raw
-// gcexportdata blobs (already stripped of any .a/.x archive header).
-// It is designed to live for the lifetime of a persistent worker so
-// consecutive requests skip repeated os.Open + archive scanning on
-// shared dependencies (stdlib, common internal/third-party packages).
-//
-// Each entry is keyed by (file path, content identity): when the caller
-// supplies a Bazel WorkRequest input digest map via WithInputDigests,
-// the digest is used directly with zero stat syscalls; otherwise the
-// entry falls back to (file size, mtime).
+// stdlibReserveBase reserves token.Pos range [1, stdlibReserveBase) on
+// per-request FileSets for worker-cached stdlib *token.File entries
+// added via FileSet.AddExistingFiles. Workspace source files start
+// strictly above stdlibReserveBase, so stdlib and workspace positions
+// never overlap. All of Go's standard library uses ~115 MiB of Pos
+// space under x/tools' fakeFileSet; 512 MiB leaves wide headroom while
+// fitting comfortably in positive 32-bit int as well as 64-bit.
+const stdlibReserveBase = 1 << 29 // 512 MiB of Pos space
+
 type stdlibRealmKey struct {
 	platform  string
 	stdlibDir string
@@ -60,6 +49,8 @@ type stdlibIdentity struct {
 
 type stdlibRealm struct {
 	mu         sync.Mutex
+	platform   string
+	stdlibDir  string
 	fset       *token.FileSet
 	files      []*token.File
 	fileSet    map[*token.File]struct{}
@@ -67,8 +58,10 @@ type stdlibRealm struct {
 	identities map[string]stdlibIdentity
 }
 
-func newStdlibRealm() *stdlibRealm {
+func newStdlibRealm(platform, stdlibDir string) *stdlibRealm {
 	return &stdlibRealm{
+		platform:   platform,
+		stdlibDir:  stdlibDir,
 		fset:       token.NewFileSet(),
 		fileSet:    make(map[*token.File]struct{}),
 		pkgs:       make(map[string]*types.Package),
@@ -76,6 +69,36 @@ func newStdlibRealm() *stdlibRealm {
 	}
 }
 
+func (r *stdlibRealm) resetLocked() {
+	r.fset = token.NewFileSet()
+	r.files = nil
+	r.fileSet = make(map[*token.File]struct{})
+	r.pkgs = make(map[string]*types.Package)
+	r.identities = make(map[string]stdlibIdentity)
+}
+
+func (r *stdlibRealm) stdlibFile(importPath string) (string, bool) {
+	if r.stdlibDir == "" {
+		return "", false
+	}
+	candidate := filepath.Join(r.stdlibDir, r.platform, filepath.FromSlash(importPath)+".a")
+	if _, err := os.Stat(candidate); err == nil {
+		return candidate, true
+	}
+	return "", false
+}
+
+// ExportCache is a bounded, concurrency-safe in-memory LRU cache of raw
+// gcexportdata blobs (already stripped of any .a/.x archive header)
+// plus per-(platform, stdlibDir, goVersion) decoded stdlib realms.
+// It is designed to live for the lifetime of a persistent worker so
+// consecutive requests skip repeated os.Open, archive scanning, and
+// stdlib gcexportdata.Read decoding on shared dependencies.
+//
+// Each entry is keyed by (file path, content identity): when the caller
+// supplies a Bazel WorkRequest input digest map via WithInputDigests,
+// the digest is used directly with zero stat syscalls; otherwise the
+// entry falls back to (file size, mtime).
 type ExportCache struct {
 	maxBytes int64
 
@@ -89,6 +112,7 @@ type ExportCache struct {
 	stdlibHits   int64
 	stdlibMisses int64
 }
+
 type exportCacheEntry struct {
 	file   string
 	digest string // non-empty when validated by WorkRequest input digest
@@ -132,7 +156,7 @@ func (c *ExportCache) StdlibStats() (hits, misses int64) {
 }
 
 func (c *ExportCache) stdlibRealmFor(platform, stdlibDir, goVersion string) *stdlibRealm {
-	if c == nil {
+	if c == nil || stdlibDir == "" {
 		return nil
 	}
 	key := stdlibRealmKey{platform: platform, stdlibDir: stdlibDir, goVersion: goVersion}
@@ -141,7 +165,7 @@ func (c *ExportCache) stdlibRealmFor(platform, stdlibDir, goVersion string) *std
 	if r, ok := c.stdlibs[key]; ok {
 		return r
 	}
-	r := newStdlibRealm()
+	r := newStdlibRealm(platform, stdlibDir)
 	c.stdlibs[key] = r
 	return r
 }
@@ -163,50 +187,117 @@ func fileIdentity(file string, digests map[string]string) (stdlibIdentity, bool)
 	}, true
 }
 
-// seedRequest validates any previously cached stdlib packages referenced
-// by paths/digests, resets the realm if a stdlib artifact changed, and
-// copies the realm's immutable *token.File and *types.Package entries
-// into the request's fset and imports map.
-func (r *stdlibRealm) seedRequest(fset *token.FileSet, imports map[string]*types.Package, paths map[string]string, digests map[string]string) {
+// isClosedComplete reports whether pkg and every package transitively
+// reachable via pkg.Imports() (excluding unsafe) are Complete. Only
+// closed-complete subgraphs are ever exposed from stdlibRealm so a
+// request-local gcexportdata.Read can never mutate a shared realm
+// *types.Package in place.
+func isClosedComplete(pkg *types.Package, seen map[*types.Package]bool) bool {
+	if pkg == nil || pkg == types.Unsafe {
+		return true
+	}
+	if !pkg.Complete() {
+		return false
+	}
+	if seen[pkg] {
+		return true
+	}
+	seen[pkg] = true
+	for _, imp := range pkg.Imports() {
+		if !isClosedComplete(imp, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+// collectCompleteClosure returns pkg and all transitive Imports() (excluding
+// unsafe) if every package in the closure is Complete, or ok=false otherwise.
+func collectCompleteClosure(pkg *types.Package) ([]*types.Package, bool) {
+	if pkg == nil || !pkg.Complete() {
+		return nil, false
+	}
+	seen := make(map[*types.Package]bool)
+	if !isClosedComplete(pkg, seen) {
+		return nil, false
+	}
+	out := make([]*types.Package, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	return out, true
+}
+
+func (r *stdlibRealm) collectNewFilesLocked() ([]*token.File, bool) {
+	var added []*token.File
+	overflow := false
+	r.fset.Iterate(func(f *token.File) bool {
+		if f.Base()+f.Size() >= stdlibReserveBase {
+			overflow = true
+			return false
+		}
+		if _, seen := r.fileSet[f]; !seen {
+			added = append(added, f)
+		}
+		return true
+	})
+	if overflow || r.fset.Base() >= stdlibReserveBase {
+		return nil, false
+	}
+	for _, f := range added {
+		r.fileSet[f] = struct{}{}
+		r.files = append(r.files, f)
+	}
+	return added, true
+}
+
+// seedRequest validates previously cached stdlib packages against
+// digests/stat, resets the realm if any stdlib artifact changed, and
+// seeds reqFset and reqImports with ONLY closed-complete stdlib
+// packages so request-local decodes never mutate shared realm state.
+func (r *stdlibRealm) seedRequest(reqFset *token.FileSet, reqImports map[string]*types.Package, digests map[string]string) map[string]bool {
 	if r == nil {
-		return
+		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	// Check if any cached stdlib file has a mismatched identity.
-	stale := false
-	for pkgPath, prev := range r.identities {
-		file := prev.file
-		if p, ok := paths[pkgPath]; ok {
-			file = p
-		}
-		cur, ok := fileIdentity(file, digests)
+	if r.fset.Base() >= stdlibReserveBase {
+		r.resetLocked()
+		return nil
+	}
+	for _, prev := range r.identities {
+		cur, ok := fileIdentity(prev.file, digests)
 		if !ok || cur != prev {
-			stale = true
-			break
+			r.resetLocked()
+			return nil
 		}
 	}
-	if stale {
-		r.fset = token.NewFileSet()
-		r.files = nil
-		r.fileSet = make(map[*token.File]struct{})
-		r.pkgs = make(map[string]*types.Package)
-		r.identities = make(map[string]stdlibIdentity)
-		return
+	seeded := make(map[string]bool, len(r.pkgs))
+	for path, pkg := range r.pkgs {
+		if _, ok := collectCompleteClosure(pkg); ok {
+			reqImports[path] = pkg
+			seeded[path] = true
+		}
 	}
-	if len(r.files) > 0 {
-		fset.AddExistingFiles(r.files...)
+	if len(seeded) > 0 && len(r.files) > 0 {
+		reqFset.AddExistingFiles(r.files...)
 	}
-	for k, v := range r.pkgs {
-		imports[k] = v
-	}
+	return seeded
 }
 
-// importStdlib returns a cached decoded *types.Package for path or
-// decodes it into the realm's FileSet and imports map on miss. Returns
-// (nil, nil) if the realm's reserved Pos space is full so the caller
-// falls back to decoding directly into its per-request FileSet.
+// importStdlib returns a cached decoded *types.Package for path (which
+// MUST have been resolved from r.stdlibDir) or decodes path plus its
+// transitive stdlib dependencies into the realm.
+//
+// Returns (nil, nil) — signalling the caller to fall back cleanly to
+// decoding directly into its per-request FileSet/imports map — when:
+//   - reqImports already contains a package (even an incomplete partial)
+//     for path or any of its transitive dependencies with a different
+//     *types.Package pointer (preserving pointer identity),
+//   - the realm's FileSet would overflow stdlibReserveBase, or
+//   - path's transitive dependency closure cannot be completed entirely
+//     within stdlibDir.
 func (r *stdlibRealm) importStdlib(
 	ec *ExportCache,
 	reqFset *token.FileSet,
@@ -214,6 +305,13 @@ func (r *stdlibRealm) importStdlib(
 	path, file string,
 	digests map[string]string,
 ) (*types.Package, error) {
+	// If an earlier non-stdlib decode already created a request-local
+	// partial *types.Package for path, let the caller complete it in place
+	// rather than introducing a second *types.Package instance.
+	if existing, ok := reqImports[path]; ok && !existing.Complete() {
+		return nil, nil
+	}
+
 	ident, ok := fileIdentity(file, digests)
 	if !ok {
 		return nil, nil
@@ -222,55 +320,54 @@ func (r *stdlibRealm) importStdlib(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if pkg, exists := r.pkgs[path]; exists && pkg.Complete() && r.identities[path] == ident {
-		if len(r.files) > 0 {
-			reqFset.AddExistingFiles(r.files...)
-		}
-		for k, v := range r.pkgs {
-			reqImports[k] = v
-		}
-		ec.mu.Lock()
-		ec.stdlibHits++
-		ec.mu.Unlock()
-		return pkg, nil
-	}
-
-	if r.fset.Base() >= stdlibMaxBase {
+	if r.fset.Base() >= stdlibReserveBase {
 		return nil, nil
 	}
 
-	var blob []byte
-	if b, size, mtime, hit := ec.get(file, ident.digest); hit {
-		blob = b
-	} else {
-		var err error
-		blob, err = readRawExportBytes(path, file)
-		if err != nil {
-			return nil, err
+	// Fast path: already decoded and closed-complete in the realm.
+	if pkg, exists := r.pkgs[path]; exists && r.identities[path] == ident {
+		if closure, ok := collectCompleteClosure(pkg); ok {
+			if hasPointerConflict(reqImports, closure) {
+				return nil, nil
+			}
+			if len(r.files) > 0 {
+				reqFset.AddExistingFiles(r.files...)
+			}
+			for _, p := range closure {
+				reqImports[p.Path()] = p
+			}
+			ec.mu.Lock()
+			ec.stdlibHits++
+			ec.mu.Unlock()
+			return pkg, nil
 		}
-		ec.put(file, ident.digest, size, mtime, blob)
 	}
 
-	pkg, err := gcexportdata.Read(bytes.NewReader(blob), r.fset, r.pkgs, path)
-	if err != nil {
-		return nil, fmt.Errorf("decode export data for %q (%s): %w", path, file, err)
+	// Decode path and transitively complete any stdlib stubs it introduced
+	// into r.pkgs so the exposed subgraph is closed-complete.
+	if err := r.decodeRecursiveLocked(ec, path, file, ident, digests); err != nil {
+		return nil, err
 	}
-	r.identities[path] = ident
 
-	var added []*token.File
-	r.fset.Iterate(func(f *token.File) bool {
-		if _, seen := r.fileSet[f]; !seen {
-			r.fileSet[f] = struct{}{}
-			r.files = append(r.files, f)
-			added = append(added, f)
-		}
-		return true
-	})
-	if len(added) > 0 {
-		reqFset.AddExistingFiles(added...)
+	if _, fits := r.collectNewFilesLocked(); !fits {
+		// Decoding crossed stdlibReserveBase. Reset the realm and let the
+		// caller decode into its own FileSet instead of risking an overlap
+		// panic in AddExistingFiles.
+		r.resetLocked()
+		return nil, nil
 	}
-	for k, v := range r.pkgs {
-		reqImports[k] = v
+
+	pkg := r.pkgs[path]
+	closure, complete := collectCompleteClosure(pkg)
+	if !complete || hasPointerConflict(reqImports, closure) {
+		return nil, nil
+	}
+
+	if len(r.files) > 0 {
+		reqFset.AddExistingFiles(r.files...)
+	}
+	for _, p := range closure {
+		reqImports[p.Path()] = p
 	}
 	ec.mu.Lock()
 	ec.stdlibMisses++
@@ -278,24 +375,79 @@ func (r *stdlibRealm) importStdlib(
 	return pkg, nil
 }
 
-// isStdlibImport reports whether importPath looks like a Go standard
-// library package (no dot in its first path segment, not "vendor", and
-// not belonging to the analyzed module/package).
-func isStdlibImport(importPath, modulePath, pkgPath string) bool {
-	if importPath == "" || importPath == "unsafe" || importPath == pkgPath {
-		return false
+func hasPointerConflict(reqImports map[string]*types.Package, closure []*types.Package) bool {
+	for _, p := range closure {
+		if existing, ok := reqImports[p.Path()]; ok && existing != p {
+			return true
+		}
 	}
-	if modulePath != "" && (importPath == modulePath || strings.HasPrefix(importPath, modulePath+"/")) {
-		return false
+	return false
+}
+
+func (r *stdlibRealm) decodeRecursiveLocked(
+	ec *ExportCache,
+	rootPath, rootFile string,
+	rootIdent stdlibIdentity,
+	digests map[string]string,
+) error {
+	type workItem struct {
+		path  string
+		file  string
+		ident stdlibIdentity
 	}
-	first := importPath
-	if i := strings.IndexByte(first, '/'); i >= 0 {
-		first = first[:i]
+	queue := []workItem{{path: rootPath, file: rootFile, ident: rootIdent}}
+	attempted := map[string]bool{rootPath: true}
+
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+
+		if p, ok := r.pkgs[item.path]; ok && p.Complete() && r.identities[item.path] == item.ident {
+			continue
+		}
+		if r.fset.Base() >= stdlibReserveBase {
+			return nil
+		}
+
+		var blob []byte
+		if b, size, mtime, hit := ec.get(item.file, item.ident.digest); hit {
+			blob = b
+		} else {
+			var err error
+			blob, err = readRawExportBytes(item.path, item.file)
+			if err != nil {
+				return err
+			}
+			ec.put(item.file, item.ident.digest, size, mtime, blob)
+		}
+
+		pkg, err := gcexportdata.Read(bytes.NewReader(blob), r.fset, r.pkgs, item.path)
+		if err != nil {
+			return fmt.Errorf("decode export data for %q (%s): %w", item.path, item.file, err)
+		}
+		r.identities[item.path] = item.ident
+
+		for _, imp := range pkg.Imports() {
+			if imp == nil || imp == types.Unsafe || imp.Complete() {
+				continue
+			}
+			ip := imp.Path()
+			if attempted[ip] {
+				continue
+			}
+			attempted[ip] = true
+			depFile, ok := r.stdlibFile(ip)
+			if !ok {
+				continue
+			}
+			depIdent, ok := fileIdentity(depFile, digests)
+			if !ok {
+				continue
+			}
+			queue = append(queue, workItem{path: ip, file: depFile, ident: depIdent})
+		}
 	}
-	if first == "vendor" || strings.ContainsRune(first, '.') {
-		return false
-	}
-	return true
+	return nil
 }
 
 // get returns the cached raw gcexportdata bytes for file if present and
@@ -380,7 +532,7 @@ type exportCacheCtxKey struct{}
 type inputDigestsCtxKey struct{}
 
 // WithExportCache attaches cache to ctx so unit.Run reuses raw export
-// data across persistent-worker requests.
+// data and decoded stdlib packages across persistent-worker requests.
 func WithExportCache(ctx context.Context, cache *ExportCache) context.Context {
 	if cache == nil {
 		return ctx

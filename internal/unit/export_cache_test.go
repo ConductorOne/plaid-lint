@@ -7,6 +7,8 @@ package unit
 import (
 	"bytes"
 	"context"
+	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"testing"
@@ -231,21 +233,39 @@ func TestUnit_ExportCacheReuseAcrossImportcfgRuns(t *testing.T) {
 
 func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 	dir := t.TempDir()
-	// Build a fake stdlib package ("fakestd") and two consumer packages that
-	// import it across two consecutive worker requests sharing one ExportCache.
+	stdlibDir := filepath.Join(dir, "stdlib")
+	platformDir := filepath.Join(stdlibDir, "linux_amd64")
+	if err := os.MkdirAll(platformDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a fake stdlib package ("fakestd") placed under Deps.StdlibDir
+	// and a non-stdlib dotless package ("mycorp/helper") that references a
+	// type from fakestd.
 	stdSrc := filepath.Join(dir, "fakestd.go")
-	stdExport := filepath.Join(dir, "fakestd.export")
+	stdExport := filepath.Join(platformDir, "fakestd.a")
+	helperSrc := filepath.Join(dir, "helper.go")
+	helperExport := filepath.Join(dir, "helper.export")
 	c1Src := filepath.Join(dir, "c1.go")
 	c2Src := filepath.Join(dir, "c2.go")
+	cOrderSrc := filepath.Join(dir, "corder.go")
 	importcfg := filepath.Join(dir, "importcfg")
 
-	if err := os.WriteFile(stdSrc, []byte("package fakestd\n\nfunc Answer() int { return 42 }\n"), 0o600); err != nil {
+	if err := os.WriteFile(stdSrc, []byte("package fakestd\n\ntype Token struct{ N int }\n\nfunc Answer() Token { return Token{N: 42} }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(c1Src, []byte("package c1\n\nimport \"fakestd\"\n\nfunc F() int { return fakestd.Answer() }\n"), 0o600); err != nil {
+	if err := os.WriteFile(helperSrc, []byte("package helper\n\nimport \"fakestd\"\n\nfunc Make() fakestd.Token { return fakestd.Answer() }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(c2Src, []byte("package c2\n\nimport \"fakestd\"\n\nfunc G() int { return fakestd.Answer() + 1 }\n"), 0o600); err != nil {
+	if err := os.WriteFile(c1Src, []byte("package c1\n\nimport \"fakestd\"\n\nfunc F() fakestd.Token { return fakestd.Answer() }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c2Src, []byte("package c2\n\nimport \"fakestd\"\n\nfunc G() fakestd.Token { return fakestd.Answer() }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Imports non-stdlib helper BEFORE fakestd to test pointer identity (B2)
+	// and dotless non-stdlib import classification (B4).
+	if err := os.WriteFile(cOrderSrc, []byte("package corder\n\nimport (\n\t\"mycorp/helper\"\n\t\"fakestd\"\n)\n\nfunc Same() fakestd.Token {\n\tvar t fakestd.Token = helper.Make()\n\treturn t\n}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -261,7 +281,7 @@ func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 		t.Fatalf("NewFilter: %v", err)
 	}
 
-	// Export fakestd.
+	// Export fakestd into stdlibDir/linux_amd64/fakestd.a.
 	stdCfg := &Config{
 		Schema:   SchemaVersion,
 		Analysis: AnalysisConfig{Mode: ModeFactsOnly},
@@ -280,18 +300,36 @@ func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 	if _, err := Run(context.Background(), stdCfg, cfg, reg, filter); err != nil {
 		t.Fatalf("fakestd Run: %v", err)
 	}
-	if err := os.WriteFile(importcfg, []byte("packagefile fakestd="+stdExport+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+
+	// Export dotless non-stdlib mycorp/helper using stdlibDir.
+	helperCfg := &Config{
+		Schema:   SchemaVersion,
+		Analysis: AnalysisConfig{Mode: ModeFactsOnly},
+		Package: PackageConfig{
+			Path:      "mycorp/helper",
+			GoFiles:   []string{helperSrc},
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+			GoVersion: "1.21",
+		},
+		Deps: DepsConfig{StdlibDir: stdlibDir},
+		Out: OutConfig{
+			Sarif:  filepath.Join(dir, "helper.sarif"),
+			Export: helperExport,
+		},
+	}
+	if _, err := Run(context.Background(), helperCfg, cfg, reg, filter); err != nil {
+		t.Fatalf("helper Run: %v", err)
 	}
 
-	ec := NewExportCache(0)
-	ctx := WithInputDigests(WithExportCache(context.Background(), ec), map[string]string{stdExport: "sha256:std-v1"})
+	if err := os.WriteFile(importcfg, []byte("packagefile mycorp/helper="+helperExport+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	mkConsumer := func(pkg, src, sarif string) *Config {
 		return &Config{
 			Schema:   SchemaVersion,
 			Analysis: AnalysisConfig{Mode: ModeFull},
-			Module:   ModuleConfig{Path: "example.com/mod"},
 			Package: PackageConfig{
 				Path:      pkg,
 				GoFiles:   []string{src},
@@ -299,12 +337,37 @@ func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 				GOARCH:    "amd64",
 				GoVersion: "1.21",
 			},
-			Deps: DepsConfig{Importcfg: importcfg},
+			Deps: DepsConfig{Importcfg: importcfg, StdlibDir: stdlibDir},
 			Out:  OutConfig{Sarif: sarif},
 		}
 	}
 
-	// Request 1: cold miss decodes fakestd into stdlibRealm.
+	// B2 + B4 regression: cold cache, empty Module.Path, non-stdlib dotless
+	// "mycorp/helper" imported BEFORE stdlib "fakestd". Must type-check with
+	// zero type errors (no pointer identity split) and must NOT route
+	// mycorp/helper into stdlibRealm.
+	ecOrder := NewExportCache(0)
+	ctxOrder := WithInputDigests(WithExportCache(context.Background(), ecOrder), map[string]string{
+		stdExport:    "sha256:std-v1",
+		helperExport: "sha256:helper-v1",
+	})
+	cpOrder, err := typecheck(ctxOrder, mkConsumer("mycorp/corder", cOrderSrc, filepath.Join(dir, "corder.sarif")))
+	if err != nil {
+		t.Fatalf("typecheck corder: %v", err)
+	}
+	if len(cpOrder.typeErrs) > 0 {
+		t.Fatalf("unexpected type errors (pointer identity split): %v", cpOrder.typeErrs)
+	}
+	if realm := ecOrder.stdlibRealmFor("linux_amd64", stdlibDir, "1.21"); realm != nil {
+		if _, ok := realm.pkgs["mycorp/helper"]; ok {
+			t.Fatalf("dotless non-stdlib package mycorp/helper was wrongly cached in stdlibRealm")
+		}
+	}
+
+	// Reuse, position safety, and invalidation on digest change.
+	ec := NewExportCache(0)
+	ctx := WithInputDigests(WithExportCache(context.Background(), ec), map[string]string{stdExport: "sha256:std-v1"})
+
 	cp1, err := typecheck(ctx, mkConsumer("example.com/mod/c1", c1Src, filepath.Join(dir, "c1.sarif")))
 	if err != nil {
 		t.Fatalf("typecheck c1: %v", err)
@@ -318,8 +381,6 @@ func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 		t.Fatalf("c1 stdlib position mismatch: %+v", pos)
 	}
 
-	// Request 2: warm hit reuses the exact decoded *types.Package pointer with
-	// valid non-overlapping positions on the fresh FileSet.
 	cp2, err := typecheck(ctx, mkConsumer("example.com/mod/c2", c2Src, filepath.Join(dir, "c2.sarif")))
 	if err != nil {
 		t.Fatalf("typecheck c2: %v", err)
@@ -335,12 +396,11 @@ func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 	if pos := cp2.fset.Position(stdObj2.Pos()); filepath.Base(pos.Filename) != "fakestd.go" {
 		t.Fatalf("c2 stdlib position mismatch: %+v", pos)
 	}
-	// Verify workspace file positions don't collide with stdlib positions.
 	if pos := cp2.fset.Position(cp2.files[0].Package); filepath.Base(pos.Filename) != "c2.go" {
 		t.Fatalf("c2 workspace position mismatch: %+v", pos)
 	}
 
-	// Request 3: digest change must invalidate the stdlib realm and re-decode.
+	// Digest change must invalidate the stdlib realm and re-decode.
 	ctxV2 := WithInputDigests(WithExportCache(context.Background(), ec), map[string]string{stdExport: "sha256:std-v2"})
 	cp3, err := typecheck(ctxV2, mkConsumer("example.com/mod/c2", c2Src, filepath.Join(dir, "c2v2.sarif")))
 	if err != nil {
@@ -348,5 +408,53 @@ func TestUnit_StdlibPackageCacheReuseAndPositionSafety(t *testing.T) {
 	}
 	if cp3.imports["fakestd"] == cp1.imports["fakestd"] {
 		t.Fatalf("expected fresh *types.Package after stdlib digest change")
+	}
+
+	// B1 regression: realm FileSet near stdlibReserveBase must fall back
+	// cleanly instead of panicking on AddExistingFiles overlap.
+	ecOverflow := NewExportCache(0)
+	realm := ecOverflow.stdlibRealmFor("linux_amd64", stdlibDir, "1.21")
+	realm.fset.AddFile("sentinel.go", stdlibReserveBase-10, 5)
+	ctxOverflow := WithInputDigests(WithExportCache(context.Background(), ecOverflow), map[string]string{stdExport: "sha256:std-v1"})
+	cpOver, err := typecheck(ctxOverflow, mkConsumer("example.com/mod/c1", c1Src, filepath.Join(dir, "over.sarif")))
+	if err != nil {
+		t.Fatalf("typecheck near stdlibReserveBase failed: %v", err)
+	}
+	if len(cpOver.typeErrs) > 0 {
+		t.Fatalf("unexpected type errors on overflow fallback: %v", cpOver.typeErrs)
+	}
+}
+
+func TestStdlibRealm_NeverSeedsIncompletePackages(t *testing.T) {
+	r := newStdlibRealm("linux_amd64", t.TempDir())
+
+	// Complete leaf package (no deps) — safe to seed.
+	leaf := types.NewPackage("leaf", "leaf")
+	leaf.MarkComplete()
+
+	// Incomplete stub — MUST NOT be seeded (would be mutated in place by request-local decodes).
+	partial := types.NewPackage("partial", "partial")
+
+	// Complete package that references an incomplete transitive stub — MUST NOT be seeded.
+	wrapper := types.NewPackage("wrapper", "wrapper")
+	wrapper.SetImports([]*types.Package{partial})
+	wrapper.MarkComplete()
+
+	r.pkgs["leaf"] = leaf
+	r.pkgs["partial"] = partial
+	r.pkgs["wrapper"] = wrapper
+
+	reqFset := token.NewFileSet()
+	reqImports := make(map[string]*types.Package)
+	seeded := r.seedRequest(reqFset, reqImports, nil)
+
+	if !seeded["leaf"] || reqImports["leaf"] != leaf {
+		t.Fatalf("expected closed-complete package 'leaf' to be seeded")
+	}
+	if seeded["partial"] || reqImports["partial"] != nil {
+		t.Fatalf("incomplete package 'partial' must not be seeded into request imports")
+	}
+	if seeded["wrapper"] || reqImports["wrapper"] != nil {
+		t.Fatalf("package 'wrapper' with incomplete transitive import must not be seeded")
 	}
 }
