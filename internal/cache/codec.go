@@ -2,6 +2,7 @@ package cache
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -33,34 +34,44 @@ const (
 // link(2) O_EXCL primitive's first-writer-wins semantics are observable
 // at the bytes level, not just the actionID level.
 func writeEnvelope(w io.Writer, kind byte, sections [][]byte) error {
-	if _, err := w.Write(envelopeMagic); err != nil {
+	h := sha256.New()
+	mw := io.MultiWriter(w, h)
+	if _, err := mw.Write(envelopeMagic); err != nil {
 		return err
 	}
-	if _, err := w.Write([]byte{kind}); err != nil {
+	if _, err := mw.Write([]byte{kind}); err != nil {
 		return err
 	}
 	var lenBuf [4]byte
 	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(sections)))
-	if _, err := w.Write(lenBuf[:]); err != nil {
+	if _, err := mw.Write(lenBuf[:]); err != nil {
 		return err
 	}
 	for _, s := range sections {
 		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(s)))
-		if _, err := w.Write(lenBuf[:]); err != nil {
+		if _, err := mw.Write(lenBuf[:]); err != nil {
 			return err
 		}
-		if _, err := w.Write(s); err != nil {
+		if _, err := mw.Write(s); err != nil {
 			return err
 		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	if _, err := w.Write(sum[:]); err != nil {
+		return err
 	}
 	return nil
 }
 
 // readEnvelope is the inverse of writeEnvelope. Returns the sections list
-// and an error if the magic/kind don't match.
+// and an error if the magic/kind don't match or the trailing SHA-256
+// integrity checksum fails.
 func readEnvelope(r io.Reader, wantKind byte) ([][]byte, error) {
+	h := sha256.New()
+	tr := io.TeeReader(r, h)
 	hdr := make([]byte, 5)
-	if _, err := io.ReadFull(r, hdr); err != nil {
+	if _, err := io.ReadFull(tr, hdr); err != nil {
 		return nil, fmt.Errorf("read envelope header: %w", err)
 	}
 	if !bytes.Equal(hdr[:4], envelopeMagic) {
@@ -70,7 +81,7 @@ func readEnvelope(r io.Reader, wantKind byte) ([][]byte, error) {
 		return nil, fmt.Errorf("envelope kind mismatch: want %d, got %d", wantKind, hdr[4])
 	}
 	var lenBuf [4]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+	if _, err := io.ReadFull(tr, lenBuf[:]); err != nil {
 		return nil, fmt.Errorf("read section count: %w", err)
 	}
 	nSections := binary.LittleEndian.Uint32(lenBuf[:])
@@ -79,7 +90,7 @@ func readEnvelope(r io.Reader, wantKind byte) ([][]byte, error) {
 	}
 	sections := make([][]byte, nSections)
 	for i := range sections {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		if _, err := io.ReadFull(tr, lenBuf[:]); err != nil {
 			return nil, fmt.Errorf("read section %d length: %w", i, err)
 		}
 		n := binary.LittleEndian.Uint32(lenBuf[:])
@@ -87,10 +98,22 @@ func readEnvelope(r io.Reader, wantKind byte) ([][]byte, error) {
 			return nil, fmt.Errorf("section %d too large: %d", i, n)
 		}
 		buf := make([]byte, n)
-		if _, err := io.ReadFull(r, buf); err != nil {
+		if _, err := io.ReadFull(tr, buf); err != nil {
 			return nil, fmt.Errorf("read section %d body: %w", i, err)
 		}
 		sections[i] = buf
+	}
+	var wantSum, gotSum [sha256.Size]byte
+	h.Sum(wantSum[:0])
+	if _, err := io.ReadFull(r, gotSum[:]); err != nil {
+		return nil, fmt.Errorf("read envelope checksum: %w", err)
+	}
+	if gotSum != wantSum {
+		return nil, fmt.Errorf("envelope checksum mismatch")
+	}
+	var extra [1]byte
+	if n, _ := r.Read(extra[:]); n > 0 {
+		return nil, fmt.Errorf("envelope has unexpected trailing bytes")
 	}
 	return sections, nil
 }

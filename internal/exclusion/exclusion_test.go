@@ -114,12 +114,6 @@ func TestFilter_ConfigDigestChangesForSuppressionInputs(t *testing.T) {
 			},
 		},
 		{
-			name: "target_dirs",
-			make: func(t *testing.T) *Filter {
-				return mustFilter(t, baseCfg, []string{"./pkg/bar/..."})
-			},
-		},
-		{
 			name: "uniq_by_line",
 			make: func(t *testing.T) *Filter {
 				f := mustFilter(t, baseCfg, []string{"./pkg/foo/..."})
@@ -143,6 +137,19 @@ func TestFilter_ConfigDigestChangesForSuppressionInputs(t *testing.T) {
 				t.Fatalf("digest did not change for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestFilter_ConfigDigestIgnoresTargetDirs(t *testing.T) {
+	cfg := makeCfg(config.LinterExclusions{}, nil)
+	full := mustFilter(t, cfg, nil)
+	sub := mustFilter(t, cfg, []string{"./pkg/foo/..."})
+	other := mustFilter(t, cfg, []string{"./pkg/bar"})
+	if full.ConfigDigest() != sub.ConfigDigest() {
+		t.Fatalf("ConfigDigest differed between ./... and ./pkg/foo/...")
+	}
+	if sub.ConfigDigest() != other.ConfigDigest() {
+		t.Fatalf("ConfigDigest differed between ./pkg/foo/... and ./pkg/bar")
 	}
 }
 

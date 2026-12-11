@@ -891,3 +891,28 @@ func TestCacheGC_DisableGCEnv(t *testing.T) {
 		t.Errorf("PLAID_DISABLE_GC=1 did not suppress GC (even with FORCE_GC set)")
 	}
 }
+
+func TestEnvelopeChecksumRejectsBitFlipAndTrailingBytes(t *testing.T) {
+	e := &L1Entry{Analyzer: "test", PackageID: "example.com/p", ToolVersion: "v1"}
+	raw, err := e.Encode()
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if _, err := DecodeL1(raw); err != nil {
+		t.Fatalf("DecodeL1 valid: %v", err)
+	}
+	flipped := append([]byte(nil), raw...)
+	flipped[len(flipped)-1] ^= 0x01
+	if _, err := DecodeL1(flipped); err == nil {
+		t.Fatalf("DecodeL1 accepted bit-flipped checksum")
+	}
+	payloadFlipped := append([]byte(nil), raw...)
+	payloadFlipped[len(payloadFlipped)/2] ^= 0x01
+	if _, err := DecodeL1(payloadFlipped); err == nil {
+		t.Fatalf("DecodeL1 accepted bit-flipped payload")
+	}
+	trailing := append(append([]byte(nil), raw...), 0x42)
+	if _, err := DecodeL1(trailing); err == nil {
+		t.Fatalf("DecodeL1 accepted trailing bytes")
+	}
+}

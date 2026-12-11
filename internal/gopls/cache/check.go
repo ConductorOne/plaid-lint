@@ -157,6 +157,7 @@ type typeCheckBatch struct {
 	// Consulted by L1's TypeUseExportedTypesOnly scope so body-only edits
 	// in upstream packages don't invalidate downstream L1 entries.
 	exportDigests sync.Map // PackageID → [32]byte
+	l2StoreMu     sync.Map // PackageID → *sync.Mutex
 
 	// onNodeAnalyzed is the post-analysis callback installed by
 	// the engine. Invoked in enqueue after each node's summary is set
@@ -822,6 +823,15 @@ func (b *typeCheckBatch) l2StoreWithFiles(ph *packageHandle, pkg *types.Package,
 	if b.l2 == nil || pkg == nil || ph == nil {
 		return
 	}
+	// Serialize L2 stores per PackageID within a batch so concurrent
+	// storePackageResults / tryL2WriteThrough / checkPackageForImport
+	// goroutines cannot race on first-writer-wins WriteL2 and leave
+	// b.exportDigests holding a losing writer's bytes.
+	muAny, _ := b.l2StoreMu.LoadOrStore(ph.mp.ID, &sync.Mutex{})
+	mu := muAny.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+
 	// Cheap skip path: the L2 ID is derivable from the metadata header
 	// fields alone (without ExportData/FileSetSnapshot bytes). When the
 	// on-disk file already exists, skip the expensive
@@ -830,6 +840,11 @@ func (b *typeCheckBatch) l2StoreWithFiles(ph *packageHandle, pkg *types.Package,
 	// O_TRUNC-avoidance check) for the L1-adjacent typecheck cache.
 	headerID := b.l2ActionID(ph)
 	if b.l2.HasL2(headerID) {
+		if _, ok := b.exportDigestFor(ph.mp.ID); !ok {
+			if existing, err := b.l2.ReadL2(headerID); err == nil && existing != nil {
+				b.recordExportDigest(ph.mp.ID, existing.ExportData)
+			}
+		}
 		if b.l2Metrics != nil {
 			b.l2Metrics.skipped.Add(1)
 		}
