@@ -187,8 +187,7 @@ func NewFilter(cfg *config.Config, basePath string, targetPatterns []string) (*F
 // suppression configuration this Filter encodes: exclusion paths,
 // paths-except, rules (linters + path/path-except/text/source regexes),
 // generated-file mode, the staticcheck default-disabled set, the
-// resolved target directories, the uniq-by-line flag, and whether the
-// nolint filter is active.
+// uniq-by-line flag, and whether the nolint filter is active.
 //
 // It exists to be folded into the L0 diagnostic cache key. The L0 cache
 // stores the POST-filter per-package diagnostic stream, so a change to
@@ -199,11 +198,11 @@ func NewFilter(cfg *config.Config, basePath string, targetPatterns []string) (*F
 // that should now surface (e.g. a security-linter finding that resurfaces
 // after a suspicious exclusion is deleted).
 //
-// basePath is intentionally excluded: it is a machine-local absolute
-// path, and folding it in would break the cross-machine portability the
-// rest of the L0 key is careful to preserve. Rule matching
-// runs against module-relative paths, which are captured by targetDirs
-// and the regex sources themselves.
+// basePath and targetDirs are intentionally excluded: basePath is a
+// machine-local absolute path (rule matching runs against module-relative
+// paths), and targetDirs selects which workspace roots to report rather
+// than changing per-package suppression rules — excluding it lets narrowed
+// runs (e.g. `./pkg/foo`) reuse L0 entries warmed by `./...`.
 //
 // A nil receiver (no filter configured) returns the zero digest.
 func (f *Filter) ConfigDigest() [32]byte {
