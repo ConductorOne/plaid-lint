@@ -350,7 +350,20 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
     # closure live outside deps/embed).
     main = None
     if ctx.rule.kind != "go_test":
-        main = _lint_archive(env, target, archive, base_name, by_key, by_key_export, dep_transitive_facts, dep_transitive_fact_files, "")
+        # go_binary (package main) cannot be imported by any downstream
+        # target, so writing deep gc export data (.plaidexport) is wasted.
+        main = _lint_archive(
+            env,
+            target,
+            archive,
+            base_name,
+            by_key,
+            by_key_export,
+            dep_transitive_facts,
+            dep_transitive_fact_files,
+            "",
+            emit_export = ctx.rule.kind != "go_binary",
+        )
     if main:
         lints.append(main)
 
@@ -391,9 +404,23 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
         test_by_key = dict(by_key)
         test_by_key_export = dict(by_key_export)
         internal_fact_overrides = {}
+        # Only emit .plaidexport on an internal test archive when an
+        # external (package foo_test) archive exists to import it;
+        # external test archives themselves are never imported.
         for i, d in enumerate(internal):
             suffix = ".internal" if i == 0 else ".internal.%d" % i
-            res = _lint_archive(env, target, d, base_name + suffix, test_by_key, test_by_key_export, dep_transitive_facts, dep_transitive_fact_files, "internal")
+            res = _lint_archive(
+                env,
+                target,
+                d,
+                base_name + suffix,
+                test_by_key,
+                test_by_key_export,
+                dep_transitive_facts,
+                dep_transitive_fact_files,
+                "internal",
+                emit_export = bool(external),
+            )
             if res:
                 lints.append(res)
                 k = _pkg_key(d.data)
@@ -403,7 +430,19 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
                     test_by_key_export[k] = res.export
         for i, d in enumerate(external):
             suffix = ".xtest" if i == 0 else ".xtest.%d" % i
-            res = _lint_archive(env, target, d, base_name + suffix, test_by_key, test_by_key_export, dep_transitive_facts, dep_transitive_fact_files, "xtest", fact_overrides = internal_fact_overrides)
+            res = _lint_archive(
+                env,
+                target,
+                d,
+                base_name + suffix,
+                test_by_key,
+                test_by_key_export,
+                dep_transitive_facts,
+                dep_transitive_fact_files,
+                "xtest",
+                fact_overrides = internal_fact_overrides,
+                emit_export = False,
+            )
             if res:
                 lints.append(res)
 
@@ -506,7 +545,7 @@ def _is_cgo_archive(env, archive):
 def _format_fact_entry(entry):
     return "%s=%s" % (entry.key, entry.file.path)
 
-def _lint_archive(env, target, archive, base_name, by_key, by_key_export, transitive_facts, transitive_fact_files, memory_scope, fact_overrides = {}):
+def _lint_archive(env, target, archive, base_name, by_key, by_key_export, transitive_facts, transitive_fact_files, memory_scope, fact_overrides = {}, emit_export = True):
     """Emits the PlaidLint action for one GoArchive. Returns a struct
     (facts, sarif, export, mode, package) or None when the archive has
     nothing to lint. export is None for cgo archives in a cgo build.
@@ -619,7 +658,7 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, transi
         },
     }
     export_out = None
-    if not _is_cgo_archive(env, archive):
+    if emit_export and not _is_cgo_archive(env, archive):
         export_out = ctx.actions.declare_file(base_name + ".plaidexport")
         unit_cfg["out"]["export"] = export_out.path
 
