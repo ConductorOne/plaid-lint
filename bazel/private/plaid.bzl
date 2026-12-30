@@ -241,7 +241,18 @@ def _memory_requirements(overrides, scope, inputs_size):
         return {}
     return {"resources:memory:%d" % mb: ""}
 
-def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_validation, validation_ignore_linters, use_worker, output_suffix, stdlib):
+def _plaid_lint_aspect_impl(
+        target,
+        ctx,
+        config,
+        module_path,
+        facts_only,
+        no_validation,
+        validation_ignore_linters,
+        use_worker,
+        output_suffix,
+        stdlib,
+        skip_embedded_in_tests = False):
     # Facts available to this target's archives, keyed by compiler
     # package path (matching importcfg keys by construction). `deps`
     # contribute their own facts; lifted attributes (embed, proto
@@ -361,6 +372,15 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
     # same-class archives (future rules_go shapes) get enumerated
     # suffixes rather than colliding.
     if ctx.rule.kind == "go_test":
+        embedded_srcs = {}
+        if skip_embedded_in_tests:
+            for dep in _dep_targets(ctx, "embed"):
+                if GoArchive in dep:
+                    for s in dep[GoArchive].data.srcs:
+                        if s.extension == "go":
+                            embedded_srcs[s.path] = None
+        embedded_files = sorted(embedded_srcs.keys())
+
         own = [d for d in archive.direct if d.data.label == target.label]
         internal = []
         external = []
@@ -378,7 +398,7 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
         test_by_key_export = dict(by_key_export)
         for i, d in enumerate(internal):
             suffix = ".internal" if i == 0 else ".internal.%d" % i
-            res = _lint_archive(env, target, d, base_name + suffix, test_by_key, test_by_key_export, "internal")
+            res = _lint_archive(env, target, d, base_name + suffix, test_by_key, test_by_key_export, "internal", embedded_files = embedded_files)
             if res:
                 lints.append(res)
                 test_by_key[_pkg_key(d.data)] = res.facts
@@ -482,7 +502,7 @@ def _is_cgo_archive(env, archive):
     fails, so its export data must come from the compiler."""
     return not env.go.mode.pure and getattr(archive.source, "cgo", False)
 
-def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory_scope):
+def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory_scope, embedded_files = []):
     """Emits the PlaidLint action for one GoArchive. Returns a struct
     (facts, sarif, export, mode, package) or None when the archive has
     nothing to lint. export is None for cgo archives in a cgo build.
@@ -596,6 +616,11 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
     test_filter = getattr(archive.source, "testfilter", None)
     if test_filter in ("only", "exclude"):
         unit_cfg["package"]["test_filter"] = test_filter
+    if embedded_files:
+        src_paths = {s.path: None for s in srcs}
+        embedded_in_archive = [p for p in embedded_files if p in src_paths]
+        if embedded_in_archive:
+            unit_cfg["package"]["embedded_files"] = embedded_in_archive
 
     # Build tags: the same set GoCompilePkg's -tags gets (gotags +
     # race/msan implieds; see rules_go go/private/context.bzl). The
@@ -753,7 +778,8 @@ def make_plaid_lint_aspect(
         validation_ignore_linters = ["unused"],
         use_worker = False,
         output_suffix = "",
-        stdlib_export = Label("//bazel:stdlib_export")):
+        stdlib_export = Label("//bazel:stdlib_export"),
+        skip_embedded_in_tests = False):
     """Constructs a plaid_lint aspect bound to a configuration.
 
     See //bazel:defs.bzl for argument documentation; this factory is
@@ -804,6 +830,7 @@ def make_plaid_lint_aspect(
             use_worker = use_worker,
             output_suffix = output_suffix,
             stdlib = getattr(ctx.attr, "_plaid_stdlib_export", None),
+            skip_embedded_in_tests = skip_embedded_in_tests,
         )
 
     return aspect(
@@ -1107,6 +1134,9 @@ _SUITE_SETTING_ATTRS = {
     "_plaid_use_worker": attr.label(
         default = Label("//bazel:use_worker"),
     ),
+    "_plaid_skip_embedded_in_tests": attr.label(
+        default = Label("//bazel:skip_embedded_in_tests"),
+    ),
     # Every plaid action runs in the lint exec group, so the binary is
     # configured for that group's platform (one binary configuration
     # for the aspect and the rule alike).
@@ -1144,6 +1174,7 @@ def _suite_aspect_impl(target, ctx):
         use_worker = _flag_bool(ctx.attr._plaid_use_worker),
         output_suffix = ".suite",
         stdlib = ctx.attr._plaid_stdlib_export,
+        skip_embedded_in_tests = _flag_bool(ctx.attr._plaid_skip_embedded_in_tests),
     )
 
 plaid_lint_suite_aspect = aspect(

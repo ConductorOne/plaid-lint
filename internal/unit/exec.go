@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -227,8 +228,8 @@ func runOne(cfg *Config, cp *checkedPackage, e analyzerEntry, inputs map[*analys
 	}
 
 	files := cp.files
-	if a.Name == "gosec" && filter != nil {
-		files = gosecFiles(cp, filter)
+	if a.Name == "gosec" && (filter != nil || len(cfg.Package.EmbeddedFiles) > 0) {
+		files = gosecFiles(cp, cfg.Package.EmbeddedFiles, filter)
 	}
 
 	pass := &analysis.Pass{
@@ -286,36 +287,47 @@ func runOne(cfg *Config, cp *checkedPackage, e analyzerEntry, inputs map[*analys
 }
 
 // gosecFiles returns the subset of cp.files gosec needs to analyze.
-// When an internal test archive contains both production .go files and
-// _test.go files and every _test.go file is unconditionally excluded
-// for gosec, skipping the _test.go ASTs avoids building SSA and running
-// taint analysis over test code whose findings would all be discarded.
-// Production files cannot reference declarations in _test.go files, so
-// interprocedural analysis over the remaining files is unaffected.
-func gosecFiles(cp *checkedPackage, filter *exclusion.Filter) []*ast.File {
+//
+// Embedded go_library files (when declared via package.embedded_files)
+// are omitted because the embedded library's own PlaidLint action
+// already enforces gosec on them. Additionally, when an internal test
+// archive contains both production .go files and _test.go files and
+// every _test.go file is unconditionally excluded for gosec, skipping
+// the _test.go ASTs avoids building SSA and running taint analysis over
+// test code whose findings would all be discarded.
+func gosecFiles(cp *checkedPackage, embeddedFiles []string, filter *exclusion.Filter) []*ast.File {
 	if len(cp.files) != len(cp.goFiles) {
 		return cp.files
 	}
+	embedded := makeEmbeddedSet(embeddedFiles)
+	dropTest := filter != nil
 	hasTest := false
 	hasNonTest := false
 	for _, fn := range cp.goFiles {
+		if _, isEmb := embedded[filepath.Clean(fn)]; isEmb {
+			continue
+		}
 		if strings.HasSuffix(fn, "_test.go") {
-			if !filter.ExcludesFileForLinter("gosec", fn) {
-				return cp.files
+			if dropTest && !filter.ExcludesFileForLinter("gosec", fn) {
+				dropTest = false
 			}
 			hasTest = true
 		} else {
 			hasNonTest = true
 		}
 	}
-	if !hasTest || !hasNonTest {
+	if len(embedded) == 0 && (!dropTest || !hasTest || !hasNonTest) {
 		return cp.files
 	}
 	filtered := make([]*ast.File, 0, len(cp.files))
 	for i, fn := range cp.goFiles {
-		if !strings.HasSuffix(fn, "_test.go") {
-			filtered = append(filtered, cp.files[i])
+		if _, isEmb := embedded[filepath.Clean(fn)]; isEmb {
+			continue
 		}
+		if dropTest && strings.HasSuffix(fn, "_test.go") {
+			continue
+		}
+		filtered = append(filtered, cp.files[i])
 	}
 	return filtered
 }

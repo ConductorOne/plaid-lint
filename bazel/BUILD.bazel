@@ -62,6 +62,20 @@ bool_flag(
     build_setting_default = False,
 )
 
+# When true, internal go_test archives list the .go sources inherited
+# from embedded go_library targets in unit.json's package.embedded_files.
+# The driver still type-checks all files together (internal tests can
+# reference unexported symbols), but skips re-analyzing embedded files
+# in fact-less analyzers whose diagnostics are already enforced on the
+# embedded go_library's own PlaidLint action (unused is never skipped so
+# test-variant supersede keeps full visibility across embedded + test
+# files). Callers enabling this flag must ensure embedded go_library
+# targets are enforced alongside their go_test targets.
+bool_flag(
+    name = "skip_embedded_in_tests",
+    build_setting_default = False,
+)
+
 # Standard-library export data the plaid aspects type-check against
 # (plaid_stdlib_export: plaid-lint's `stdlib` mode over the Go
 # toolchain's SDK sources, instead of rules_go's compiled stdlib). The

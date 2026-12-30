@@ -108,6 +108,14 @@ type PackageConfig struct {
 	// "only" keeps files whose package clause does (the external
 	// archive), "" / "off" keeps everything.
 	TestFilter string `json:"test_filter,omitempty"`
+
+	// EmbeddedFiles names Go sources in GoFiles that were inherited
+	// from an embedded go_library target whose own PlaidLint action
+	// already enforces diagnostics on them. Optional. When non-empty,
+	// the driver still type-checks all GoFiles together, but fact-less
+	// non-unused analyzers only need to cover non-embedded files and
+	// non-unused diagnostics reported on EmbeddedFiles are suppressed.
+	EmbeddedFiles []string `json:"embedded_files,omitempty"`
 }
 
 // DepsConfig names the dependency artifacts.

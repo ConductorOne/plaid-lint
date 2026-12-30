@@ -12,6 +12,7 @@ import (
 
 	"github.com/conductorone/plaid-lint/internal/config"
 	"github.com/conductorone/plaid-lint/internal/exclusion"
+	"github.com/conductorone/plaid-lint/internal/output"
 )
 
 type dummyUnitFact struct{}
@@ -54,7 +55,7 @@ func TestPruneExcludedRoots_SkipsFactlessAndPromotesFactProducers(t *testing.T) 
 		{linter: "unused", analyzer: excludedWithFacts},
 		{linter: "errcheck", analyzer: kept},
 	}
-	got := pruneExcludedRoots(roots, filter, []string{"/repo/pkg/a/a_test.go"})
+	got := pruneExcludedRoots(roots, filter, []string{"/repo/pkg/a/a_test.go"}, nil)
 
 	byName := make(map[string]analyzerEntry, len(got))
 	for _, r := range got {
@@ -94,7 +95,7 @@ func TestGosecFiles_SkipsExcludedTestFilesInMixedArchive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFilter: %v", err)
 		}
-		got := gosecFiles(cp, filter)
+		got := gosecFiles(cp, nil, filter)
 		if len(got) != 1 || got[0] != fProd {
 			t.Fatalf("gosecFiles() returned %d files, want only production file", len(got))
 		}
@@ -110,7 +111,7 @@ func TestGosecFiles_SkipsExcludedTestFilesInMixedArchive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFilter: %v", err)
 		}
-		got := gosecFiles(cp, filter)
+		got := gosecFiles(cp, nil, filter)
 		if len(got) != 2 {
 			t.Fatalf("gosecFiles() returned %d files, want 2", len(got))
 		}
@@ -123,9 +124,121 @@ func TestGosecFiles_SkipsExcludedTestFilesInMixedArchive(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFilter: %v", err)
 		}
-		got := gosecFiles(cp, filter)
+		got := gosecFiles(cp, nil, filter)
 		if len(got) != 2 {
 			t.Fatalf("gosecFiles() returned %d files, want 2", len(got))
 		}
 	})
+
+	t.Run("skips_embedded_files", func(t *testing.T) {
+		cfg := config.NewDefault()
+		cfg.Linters.Exclusions.Generated = config.GeneratedModeDisable
+		filter, err := exclusion.NewFilter(cfg, "/repo", nil)
+		if err != nil {
+			t.Fatalf("NewFilter: %v", err)
+		}
+		got := gosecFiles(cp, []string{"/repo/pkg/a/a.go"}, filter)
+		if len(got) != 1 || got[0] != fTest {
+			t.Fatalf("gosecFiles() returned %d files, want only test file", len(got))
+		}
+	})
+}
+
+func TestPruneExcludedRoots_WithEmbeddedFiles(t *testing.T) {
+	factProducer := &analysis.Analyzer{
+		Name:      "factprod",
+		Doc:       "produces a fact",
+		FactTypes: []analysis.Fact{(*dummyUnitFact)(nil)},
+	}
+	gosec := &analysis.Analyzer{
+		Name:     "gosec",
+		Doc:      "factless analyzer excluded on _test.go",
+		Requires: []*analysis.Analyzer{factProducer},
+	}
+	errcheck := &analysis.Analyzer{
+		Name: "errcheck",
+		Doc:  "not excluded on _test.go",
+	}
+	unused := &analysis.Analyzer{
+		Name: "unused",
+		Doc:  "must never be pruned by embedded_files",
+	}
+
+	cfg := config.NewDefault()
+	cfg.Linters.Exclusions.Generated = config.GeneratedModeDisable
+	cfg.Linters.Exclusions.Rules = []config.ExcludeRule{
+		{BaseRule: config.BaseRule{Linters: []string{"gosec"}, Path: `_test\.go$`}},
+	}
+	filter, err := exclusion.NewFilter(cfg, "/repo", nil)
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+
+	roots := []analyzerEntry{
+		{linter: "gosec", analyzer: gosec},
+		{linter: "errcheck", analyzer: errcheck},
+		{linter: "unused", analyzer: unused},
+	}
+
+	t.Run("prunes_analyzers_excluded_on_own_test_files", func(t *testing.T) {
+		got := pruneExcludedRoots(
+			roots,
+			filter,
+			[]string{"/repo/pkg/a/a.go", "/repo/pkg/a/a_test.go"},
+			[]string{"/repo/pkg/a/a.go"},
+		)
+		byName := make(map[string]analyzerEntry, len(got))
+		for _, r := range got {
+			byName[r.analyzer.Name] = r
+		}
+		if _, ok := byName["gosec"]; ok {
+			t.Error("expected gosec to be pruned when embedded a.go is skipped and a_test.go is excluded")
+		}
+		if fp, ok := byName["factprod"]; !ok || !fp.factsOnly {
+			t.Errorf("expected factprod promoted with factsOnly=true, got %+v (present=%v)", fp, ok)
+		}
+		if _, ok := byName["errcheck"]; !ok {
+			t.Error("expected errcheck to remain for non-embedded a_test.go")
+		}
+		if _, ok := byName["unused"]; !ok {
+			t.Error("expected unused to remain for test-variant supersede")
+		}
+	})
+
+	t.Run("prunes_all_non_unused_factless_when_only_embedded_files", func(t *testing.T) {
+		got := pruneExcludedRoots(
+			roots,
+			filter,
+			[]string{"/repo/pkg/a/a.go"},
+			[]string{"/repo/pkg/a/a.go"},
+		)
+		byName := make(map[string]analyzerEntry, len(got))
+		for _, r := range got {
+			byName[r.analyzer.Name] = r
+		}
+		if _, ok := byName["gosec"]; ok {
+			t.Error("expected gosec to be pruned when all files are embedded")
+		}
+		if _, ok := byName["errcheck"]; ok {
+			t.Error("expected errcheck to be pruned when all files are embedded")
+		}
+		if _, ok := byName["unused"]; !ok {
+			t.Error("expected unused to be retained even when all files are embedded")
+		}
+	})
+}
+
+func TestDropEmbeddedDiagnostics(t *testing.T) {
+	diags := []output.Diagnostic{
+		{Linter: "errcheck", Pos: output.Position{Filename: "pkg/a/a.go", Line: 10}},
+		{Linter: "unused", Pos: output.Position{Filename: "pkg/a/a.go", Line: 20}},
+		{Linter: "errcheck", Pos: output.Position{Filename: "pkg/a/a_test.go", Line: 30}},
+	}
+	got := dropEmbeddedDiagnostics(diags, []string{"./pkg/a/a.go"})
+	if len(got) != 2 {
+		t.Fatalf("dropEmbeddedDiagnostics() returned %d diags, want 2: %+v", len(got), got)
+	}
+	if got[0].Linter != "unused" || got[1].Pos.Filename != "pkg/a/a_test.go" {
+		t.Fatalf("unexpected remaining diagnostics: %+v", got)
+	}
 }

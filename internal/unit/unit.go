@@ -104,8 +104,8 @@ func Run(ctx context.Context, cfg *Config, golangci *config.Config, reg *registr
 		} else {
 			roots, skipped := selectRoots(reg, golangci, cfg.EffectiveMode())
 			res.Warnings = append(res.Warnings, skipped...)
-			if cfg.EffectiveMode() == ModeFull && filter != nil {
-				roots = pruneExcludedRoots(roots, filter, cp.goFiles)
+			if cfg.EffectiveMode() == ModeFull {
+				roots = pruneExcludedRoots(roots, filter, cp.goFiles, cfg.Package.EmbeddedFiles)
 			}
 			er, err := runAnalyzers(ctx, cfg, cp, roots, filter)
 			if err != nil {
@@ -125,6 +125,9 @@ func Run(ctx context.Context, cfg *Config, golangci *config.Config, reg *registr
 	// declared with, which satisfies that.
 	if emitDiags && exclStream != nil {
 		diags = exclStream.AddPackage(pkgPath, diags)
+	}
+	if emitDiags && len(cfg.Package.EmbeddedFiles) > 0 {
+		diags = dropEmbeddedDiagnostics(diags, cfg.Package.EmbeddedFiles)
 	}
 	if !emitDiags {
 		diags = nil
@@ -230,20 +233,72 @@ func factProducers(roots []analyzerEntry) []analyzerEntry {
 	return out
 }
 
+func makeEmbeddedSet(embeddedFiles []string) map[string]struct{} {
+	if len(embeddedFiles) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(embeddedFiles))
+	for _, fn := range embeddedFiles {
+		set[filepath.Clean(fn)] = struct{}{}
+	}
+	return set
+}
+
+// dropEmbeddedDiagnostics removes diagnostics reported on embedded
+// go_library files (already enforced by the library's own PlaidLint
+// action). Unused diagnostics are preserved so collect's test-variant
+// supersede rule sees the full internal test archive.
+func dropEmbeddedDiagnostics(diags []output.Diagnostic, embeddedFiles []string) []output.Diagnostic {
+	embedded := makeEmbeddedSet(embeddedFiles)
+	if len(embedded) == 0 || len(diags) == 0 {
+		return diags
+	}
+	out := make([]output.Diagnostic, 0, len(diags))
+	for _, d := range diags {
+		if d.Linter != "unused" {
+			if _, ok := embedded[filepath.Clean(d.Pos.Filename)]; ok {
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	return out
+}
+
 // pruneExcludedRoots drops fact-less root analyzers whose diagnostics
-// are unconditionally excluded on every file in goFiles, while
-// promoting any transitive fact-producing Requirements so the exported
-// fact set stays identical to an unpruned run.
-func pruneExcludedRoots(roots []analyzerEntry, filter *exclusion.Filter, goFiles []string) []analyzerEntry {
-	if filter == nil || len(goFiles) == 0 {
+// are unconditionally excluded on every file they are responsible for,
+// while promoting any transitive fact-producing Requirements with
+// factsOnly=true so the exported fact set stays identical to an
+// unpruned run. When embeddedFiles is non-empty, non-unused fact-less
+// analyzers only need to cover non-embedded files (embedded files are
+// enforced by the embedded go_library's own PlaidLint action).
+func pruneExcludedRoots(roots []analyzerEntry, filter *exclusion.Filter, goFiles []string, embeddedFiles []string) []analyzerEntry {
+	if len(goFiles) == 0 || (filter == nil && len(embeddedFiles) == 0) {
 		return roots
+	}
+	embedded := makeEmbeddedSet(embeddedFiles)
+	var ownFiles []string
+	if len(embedded) > 0 {
+		ownFiles = make([]string, 0, len(goFiles))
+		for _, fn := range goFiles {
+			if _, ok := embedded[filepath.Clean(fn)]; !ok {
+				ownFiles = append(ownFiles, fn)
+			}
+		}
 	}
 	out := make([]analyzerEntry, 0, len(roots))
 	var dropped []analyzerEntry
 	for _, r := range roots {
-		if len(r.analyzer.FactTypes) == 0 && filter.ExcludesAllFilesForLinter(r.linter, goFiles) {
-			dropped = append(dropped, r)
-			continue
+		if len(r.analyzer.FactTypes) == 0 {
+			if len(embedded) > 0 && r.linter != "unused" {
+				if len(ownFiles) == 0 || (filter != nil && filter.ExcludesAllFilesForLinter(r.linter, ownFiles)) {
+					dropped = append(dropped, r)
+					continue
+				}
+			} else if filter != nil && filter.ExcludesAllFilesForLinter(r.linter, goFiles) {
+				dropped = append(dropped, r)
+				continue
+			}
 		}
 		out = append(out, r)
 	}
