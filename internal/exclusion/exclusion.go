@@ -447,6 +447,47 @@ func (f *Filter) dropDiagnostic(d output.Diagnostic) bool {
 	return false
 }
 
+// ExcludesFileForLinter reports whether every diagnostic emitted by
+// linter on filename would be dropped by message-independent rules
+// (file-wide exclusions from excludesFile, staticcheck default-disabled
+// checks, or pure path/linter exclusion rules with no text or source
+// predicate).
+//
+// Callers can use this to skip fact-less analyzers before running them
+// when all files in a package are unconditionally excluded.
+func (f *Filter) ExcludesFileForLinter(linter, filename string) bool {
+	if f == nil || filename == "" {
+		return false
+	}
+	if f.excludesFile(filename) {
+		return true
+	}
+	if _, ok := f.staticcheckDefaultDisabled[linter]; ok {
+		return true
+	}
+	rel := f.relativePath(filename)
+	for _, r := range f.rules {
+		if r.matchPathOnly(linter, rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExcludesAllFilesForLinter reports whether filenames is non-empty and
+// every file in filenames is unconditionally excluded for linter.
+func (f *Filter) ExcludesAllFilesForLinter(linter string, filenames []string) bool {
+	if f == nil || len(filenames) == 0 {
+		return false
+	}
+	for _, fn := range filenames {
+		if !f.ExcludesFileForLinter(linter, fn) {
+			return false
+		}
+	}
+	return true
+}
+
 // relativePath returns d's filename relative to the filter's basePath, or
 // the absolute path when filepath.Rel fails. Always forward-slashed for
 // regex stability (mirrors fsutils.NormalizePathInRegex on unix).
@@ -657,6 +698,25 @@ func (r compiledRule) match(d output.Diagnostic, rel string) bool {
 
 func (r compiledRule) empty() bool {
 	return len(r.linters) == 0 && r.path == nil && r.pathExcept == nil && r.text == nil && r.source == nil
+}
+
+// matchPathOnly reports whether r unconditionally matches every
+// diagnostic from linter in rel, regardless of diagnostic message or
+// source line. Rules with text or source predicates return false.
+func (r compiledRule) matchPathOnly(linter, rel string) bool {
+	if r.empty() || r.text != nil || r.source != nil {
+		return false
+	}
+	if len(r.linters) > 0 && !matchLinterName(r.linters, linter) {
+		return false
+	}
+	if r.path != nil && !r.path.MatchString(rel) {
+		return false
+	}
+	if r.pathExcept != nil && r.pathExcept.MatchString(rel) {
+		return false
+	}
+	return true
 }
 
 // matchLinterName reports whether the diagnostic's emitting analyzer

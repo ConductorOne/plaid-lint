@@ -834,3 +834,54 @@ func TestSeedGeneratedFromAST_LaxParityWithDetectGenerated(t *testing.T) {
 		})
 	}
 }
+
+func TestExcludesFileForLinter(t *testing.T) {
+	cfg := config.NewDefault()
+	cfg.Linters.Exclusions.Generated = config.GeneratedModeDisable
+	cfg.Linters.Exclusions.Paths = []string{`^vendor/`}
+	cfg.Linters.Exclusions.Rules = []config.ExcludeRule{
+		{BaseRule: config.BaseRule{Linters: []string{"gosec", "govet"}, Path: `_test\.go$`}},
+		{BaseRule: config.BaseRule{Linters: []string{"errcheck"}, Path: `_test\.go$`, Text: `Close`}},
+		{BaseRule: config.BaseRule{Linters: []string{"staticcheck"}, PathExcept: `^pkg/keep/`}},
+	}
+	f, err := NewFilter(cfg, "/repo", nil)
+	if err != nil {
+		t.Fatalf("NewFilter: %v", err)
+	}
+
+	cases := []struct {
+		linter string
+		file   string
+		want   bool
+	}{
+		{"gosec", "/repo/pkg/a/a_test.go", true},
+		{"gosec", "/repo/pkg/a/a.go", false},
+		// Family alias: govet rule covers sub-analyzer names like printf.
+		{"printf", "/repo/pkg/a/a_test.go", true},
+		{"printf", "/repo/pkg/a/a.go", false},
+		// Rule with text predicate must not unconditionally exclude.
+		{"errcheck", "/repo/pkg/a/a_test.go", false},
+		// path-except rule with family alias.
+		{"SA1000", "/repo/pkg/other/a.go", true},
+		{"SA1000", "/repo/pkg/keep/a.go", false},
+		// File-wide paths exclusion applies to all linters.
+		{"errcheck", "/repo/vendor/x/x.go", true},
+		// staticcheck default-disabled check is excluded on any file.
+		{"ST1000", "/repo/pkg/keep/a.go", true},
+	}
+	for _, tc := range cases {
+		if got := f.ExcludesFileForLinter(tc.linter, tc.file); got != tc.want {
+			t.Errorf("ExcludesFileForLinter(%q, %q) = %v, want %v", tc.linter, tc.file, got, tc.want)
+		}
+	}
+
+	if !f.ExcludesAllFilesForLinter("gosec", []string{"/repo/pkg/a/a_test.go", "/repo/pkg/a/b_test.go"}) {
+		t.Error("expected ExcludesAllFilesForLinter=true when all files are excluded")
+	}
+	if f.ExcludesAllFilesForLinter("gosec", []string{"/repo/pkg/a/a.go", "/repo/pkg/a/a_test.go"}) {
+		t.Error("expected ExcludesAllFilesForLinter=false for mixed production + test files")
+	}
+	if f.ExcludesAllFilesForLinter("gosec", nil) {
+		t.Error("expected ExcludesAllFilesForLinter=false for empty file slice")
+	}
+}
