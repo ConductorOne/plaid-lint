@@ -146,6 +146,25 @@ func ComputeKey(cfgPath string, cfg *unit.Config, toolID string) (Key, error) {
 		}
 	}
 
+	if cfg.Deps.FactsManifest != "" {
+		if err := kb.file("facts_manifest", cfg.Deps.FactsManifest); err != nil {
+			return Key{}, err
+		}
+		manifestFiles, err := unit.FactsManifestFiles(cfg.Deps.FactsManifest)
+		if err != nil {
+			return Key{}, fmt.Errorf("unitcache: %w", err)
+		}
+		for _, ip := range sortedKeys(manifestFiles) {
+			if _, overridden := cfg.Deps.Facts[ip]; overridden {
+				continue
+			}
+			kb.field("dep_facts", []byte(ip))
+			if err := kb.file("dep_facts_body", manifestFiles[ip]); err != nil {
+				return Key{}, err
+			}
+		}
+	}
+
 	for _, ip := range sortedKeys(cfg.Deps.Facts) {
 		kb.field("dep_facts", []byte(ip))
 		if err := kb.file("dep_facts_body", cfg.Deps.Facts[ip]); err != nil {
@@ -185,7 +204,7 @@ func anyAbsolutePath(cfg *unit.Config) bool {
 		paths = append(paths, p)
 	}
 	paths = append(paths,
-		cfg.Deps.Importcfg, cfg.Deps.StdlibDir,
+		cfg.Deps.Importcfg, cfg.Deps.FactsManifest, cfg.Deps.StdlibDir,
 		cfg.Analysis.Config, cfg.Module.GoMod,
 		cfg.Out.Sarif, cfg.Out.Facts, cfg.Out.Export)
 	for _, p := range paths {

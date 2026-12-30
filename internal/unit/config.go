@@ -121,10 +121,17 @@ type DepsConfig struct {
 	// them apart by their leading bytes.
 	Importcfg string `json:"importcfg"`
 
-	// Facts maps direct-dependency import paths to their .plaidfacts
-	// files. Missing entries mean "no facts" (stdlib, unlinted
-	// third-party) and are tolerated, like nogo.
+	// Facts maps dependency import paths to their .plaidfacts files.
+	// Missing entries mean "no facts" (stdlib, unlinted third-party)
+	// and are tolerated, like nogo. Entries here override any matching
+	// key in FactsManifest.
 	Facts map[string]string `json:"facts,omitempty"`
+
+	// FactsManifest is an optional path to a newline-delimited file of
+	// `<importpath>=<file>` entries mapping dependency import paths
+	// (including transitive dependencies for shallow facts) to their
+	// .plaidfacts files. Empty lines and `#` comments are ignored.
+	FactsManifest string `json:"facts_manifest,omitempty"`
 
 	// StdlibDir is an optional directory of standard-library export
 	// data laid out as <StdlibDir>/<goos>_<goarch>/<importpath>.a
@@ -161,6 +168,14 @@ type AnalysisConfig struct {
 	// EnableOnly restricts the run to the named linters (post-config
 	// resolution), mirroring `run --enable-only`. Optional.
 	EnableOnly []string `json:"enable_only,omitempty"`
+
+	// ShallowFacts enables shallow fact encoding/decoding: each
+	// package's .plaidfacts file encodes only facts belonging to that
+	// package (no transitive re-export), and decoding reads facts for
+	// every package loaded during type-checking (direct and indirect)
+	// from Deps.Facts and Deps.FactsManifest. Eliminates quadratic
+	// .plaidfacts growth across deep dependency graphs.
+	ShallowFacts bool `json:"shallow_facts,omitempty"`
 }
 
 // OutConfig names the declared outputs. Every named output is written
@@ -266,4 +281,28 @@ func (c *Config) EffectiveMode() Mode {
 		return ModeFull
 	}
 	return c.Analysis.Mode
+}
+
+// FactsManifestFiles parses a newline-delimited `<importpath>=<file>`
+// manifest file into a map from import path to .plaidfacts path.
+// Later lines win on duplicate keys; blank lines and `#` comments are
+// ignored.
+func FactsManifestFiles(path string) (map[string]string, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read facts manifest %s: %w", path, err)
+	}
+	out := make(map[string]string)
+	for i, line := range bytes.Split(body, []byte("\n")) {
+		s := string(bytes.TrimSpace(line))
+		if s == "" || s[0] == '#' {
+			continue
+		}
+		eq := bytes.IndexByte([]byte(s), '=')
+		if eq <= 0 || eq == len(s)-1 {
+			return nil, fmt.Errorf("facts manifest %s:%d: malformed entry %q", path, i+1, s)
+		}
+		out[s[:eq]] = s[eq+1:]
+	}
+	return out, nil
 }

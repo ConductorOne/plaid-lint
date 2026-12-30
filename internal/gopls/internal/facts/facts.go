@@ -249,22 +249,35 @@ func DecodeGobFacts(data []byte) (GobFacts, error) {
 // hoisted out so callers can memoize it across consumers. An empty
 // GobFacts from read is equivalent to an empty blob.
 func (d *Decoder) DecodeFromGobFacts(read func(pkgPath string) (GobFacts, error)) (*Set, error) {
-	// Read facts from imported packages.
-	// Facts may describe indirectly imported packages, or their objects.
+	imports := d.pkg.Imports()
+	pkgPaths := make([]string, len(imports))
+	for i, imp := range imports {
+		pkgPaths[i] = imp.Path()
+	}
+	return d.DecodeFromGobFactsForPackages(pkgPaths, read)
+}
+
+// DecodeFromGobFactsForPackages decodes facts for the given package
+// paths (direct and/or indirect dependencies) rather than only
+// d.pkg.Imports(). Used with [Set.EncodeShallow], where each
+// dependency's fact file contains only facts about its own objects
+// and callers supply every package loaded during type-checking.
+func (d *Decoder) DecodeFromGobFactsForPackages(pkgPaths []string, read func(pkgPath string) (GobFacts, error)) (*Set, error) {
+	// Read facts from the requested dependency packages.
 	m := make(map[key]analysis.Fact) // one big bucket
-	for _, imp := range d.pkg.Imports() {
+	for _, impPath := range pkgPaths {
 		logf := func(format string, args ...any) {
 			if debug {
 				prefix := fmt.Sprintf("in %s, importing %s: ",
-					d.pkg.Path(), imp.Path())
+					d.pkg.Path(), impPath)
 				log.Print(prefix, fmt.Sprintf(format, args...))
 			}
 		}
 
-		gf, err := read(imp.Path())
+		gf, err := read(impPath)
 		if err != nil {
 			return nil, fmt.Errorf("in %s, can't import facts for package %q: %v",
-				d.pkg.Path(), imp.Path(), err)
+				d.pkg.Path(), impPath, err)
 		}
 		if len(gf.facts) == 0 {
 			continue // no facts
@@ -326,7 +339,16 @@ func SetDecodeCountHook(fn func()) func() {
 // It may fail if one of the Facts could not be gob-encoded, but this is
 // a sign of a bug in an Analyzer.
 func (s *Set) Encode() []byte {
-	b, _ := s.encode()
+	b, _ := s.encode(false)
+	return b
+}
+
+// EncodeShallow encodes only the facts belonging to s.pkg itself,
+// without re-exporting imported facts from transitive dependencies.
+// Callers decoding shallow fact files must supply every package
+// loaded during type-checking via [Decoder.DecodeFromGobFactsForPackages].
+func (s *Set) EncodeShallow() []byte {
+	b, _ := s.encode(true)
 	return b
 }
 
@@ -334,18 +356,19 @@ func (s *Set) Encode() []byte {
 // decoded slice the encoder built internally. The returned GobFacts
 // aliases that slice and must NOT be mutated.
 func (s *Set) EncodeAndGobFacts() ([]byte, GobFacts) {
-	b, gf := s.encode()
+	b, gf := s.encode(false)
 	return b, GobFacts{facts: gf}
 }
 
-// encode is the shared implementation of Encode and EncodeAndGobFacts.
-func (s *Set) encode() ([]byte, []gobFact) {
+// encode is the shared implementation of Encode, EncodeShallow, and
+// EncodeAndGobFacts.
+func (s *Set) encode(shallow bool) ([]byte, []gobFact) {
 	encoder := new(objectpath.Encoder)
 
 	// TODO(adonovan): opt: use a more efficient encoding
 	// that avoids repeating PkgPath for each fact.
 
-	// Gather all facts, including those from imported packages.
+	// Gather all facts, including (unless shallow) those from imported packages.
 	var gobFacts []gobFact
 
 	// Block any concurrent gcimporter Scope.Insert while we walk Scopes via
@@ -361,23 +384,16 @@ func (s *Set) encode() ([]byte, []gobFact) {
 			log.Printf("%v => %s\n", k, fact)
 		}
 
-		// Don't export facts that we imported from another
-		// package, unless they represent fields or methods,
-		// or package-level types.
-		// (Facts about packages, and other package-level
-		// objects, are only obtained from direct imports so
-		// they needn't be reexported.)
-		//
-		// This is analogous to the pruning done by "deep"
-		// export data for types, but not as precise because
-		// we aren't careful about which structs or methods
-		// we rexport: it should be only those referenced
-		// from the API of s.pkg.
-		// TODO(adonovan): opt: be more precise. e.g.
-		// intersect with the set of objects computed by
-		// importMap(s.pkg.Imports()).
-		// TODO(adonovan): opt: implement "shallow" facts.
 		if k.pkg != s.pkg {
+			if shallow {
+				continue
+			}
+			// Don't export facts that we imported from another
+			// package, unless they represent fields or methods,
+			// or package-level types.
+			// (Facts about packages, and other package-level
+			// objects, are only obtained from direct imports so
+			// they needn't be reexported.)
 			if k.obj == nil {
 				continue // imported package fact
 			}

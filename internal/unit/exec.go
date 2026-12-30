@@ -211,7 +211,11 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 		}
 	}
 
-	res.facts = factSet.Encode()
+	if cfg.Analysis.ShallowFacts {
+		res.facts = factSet.EncodeShallow()
+	} else {
+		res.facts = factSet.Encode()
+	}
 	return res, nil
 }
 
@@ -338,11 +342,23 @@ func ignoredFiles(cfg *Config, cp *checkedPackage) []string {
 // declared dependency fact files. Imports without a declared file
 // contribute no facts (stdlib, unlinted deps) — the nogo contract.
 func decodeDepFacts(cfg *Config, cp *checkedPackage) (*facts.Set, error) {
+	factFiles := cfg.Deps.Facts
+	if cfg.Deps.FactsManifest != "" {
+		manifestFiles, err := FactsManifestFiles(cfg.Deps.FactsManifest)
+		if err != nil {
+			return nil, fmt.Errorf("unit: %w", err)
+		}
+		for k, v := range cfg.Deps.Facts {
+			manifestFiles[k] = v
+		}
+		factFiles = manifestFiles
+	}
+
 	dec := facts.NewDecoderFunc(cp.pkg, func(pkgPath string) *types.Package {
 		return cp.imports[pkgPath]
 	})
-	set, err := dec.Decode(func(pkgPath string) ([]byte, error) {
-		file, ok := cfg.Deps.Facts[pkgPath]
+	readBlob := func(pkgPath string) ([]byte, error) {
+		file, ok := factFiles[pkgPath]
 		if !ok {
 			return nil, nil // no facts for this dep
 		}
@@ -355,7 +371,34 @@ func decodeDepFacts(cfg *Config, cp *checkedPackage) (*facts.Set, error) {
 			return nil, fmt.Errorf("facts for %q (%s): %w", pkgPath, file, err)
 		}
 		return payload, nil
-	})
+	}
+	readGob := func(pkgPath string) (facts.GobFacts, error) {
+		payload, err := readBlob(pkgPath)
+		if err != nil {
+			return facts.GobFacts{}, err
+		}
+		return facts.DecodeGobFacts(payload)
+	}
+
+	var (
+		set *facts.Set
+		err error
+	)
+	if cfg.Analysis.ShallowFacts {
+		// Decode facts for every package loaded during type-checking
+		// (both direct and indirect imports) in deterministic order.
+		pkgPaths := make([]string, 0, len(cp.imports))
+		for p := range cp.imports {
+			if p == cp.pkg.Path() {
+				continue
+			}
+			pkgPaths = append(pkgPaths, p)
+		}
+		sort.Strings(pkgPaths)
+		set, err = dec.DecodeFromGobFactsForPackages(pkgPaths, readGob)
+	} else {
+		set, err = dec.DecodeFromGobFacts(readGob)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("unit: decode dependency facts: %w", err)
 	}
