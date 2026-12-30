@@ -14,7 +14,8 @@ import (
 
 	depguardpass "github.com/OpenPeeDeeP/depguard/v2"
 	forbidigopass "github.com/ashanbrown/forbidigo/v2/pkg/analyzer"
-	exhaustivepass "github.com/nishanths/exhaustive"
+	enumeratedpass "github.com/nishanths/exhaustive/passes/enumerated"
+	exhaustivepass "github.com/nishanths/exhaustive/passes/exhaustive"
 	gosecpass "github.com/securego/gosec/v2"
 	gosecanalyzers "github.com/securego/gosec/v2/analyzers"
 	gosecissue "github.com/securego/gosec/v2/issue"
@@ -114,13 +115,23 @@ func wireDepguard(cfg any) []*analysis.Analyzer {
 }
 
 // wireExhaustive translates ExhaustiveSettings to Flags.Set calls on
-// the package-global exhaustive.Analyzer. Race surface: like
+// the package-global exhaustive.Analyzer (and its required
+// enumerated.Analyzer for package-scope-only). Race surface: like
 // predeclared/nonamedreturns/gocognit/maintidx/inamedparam, the
 // underlying flag-bound globals are package-level. Today's engine
-// builds once per process. The CheckGenerated flag is deliberately
-// left at its default — exclusions.generated owns the
+// builds once per process. The -g (check-generated) flag is
+// deliberately left at its default — exclusions.generated owns the
 // generated-file gate at the engine level, mirroring golangci-lint's
 // "Should be managed with linters.exclusions.generated" stance.
+//
+// Upstream v0.18.0 redesigned flags:
+//   - check: "map" renamed to "mapliteral"; Set replaces rather than appends
+//   - default-signifies-exhaustive → -d
+//   - ignore-enum-members → -constignore
+//   - ignore-enum-types → -typeignore
+//   - package-scope-only → enumerated.Analyzer -p
+//   - explicit-exhaustive-switch / explicit-exhaustive-map → unified into -e
+//   - default-case-required → -defrequire
 func wireExhaustive(cfg any) []*analysis.Analyzer {
 	a := exhaustivepass.Analyzer
 	s, ok := cfg.(*config.ExhaustiveSettings)
@@ -128,37 +139,63 @@ func wireExhaustive(cfg any) []*analysis.Analyzer {
 		return []*analysis.Analyzer{a}
 	}
 	if len(s.Check) > 0 {
-		// exhaustive's stringsFlag.Set appends rather than replaces
-		// (similar to importas's aliasList — landmine 20). Reset with
-		// an empty input first so the user's list replaces the
-		// upstream default ({switch}) rather than unioning into it.
-		// Race surface: the underlying fCheck is a package-level var
-		// (landmine 4/exhaustive — race-class with predeclared etc.).
-		_ = a.Flags.Set(exhaustivepass.CheckFlag, "")
-		_ = a.Flags.Set(exhaustivepass.CheckFlag, strings.Join(s.Check, ","))
+		translated := make([]string, 0, len(s.Check))
+		for _, elem := range s.Check {
+			if elem == "map" {
+				elem = "mapliteral"
+			}
+			translated = append(translated, elem)
+		}
+		_ = a.Flags.Set("check", strings.Join(translated, ","))
 	}
 	if s.DefaultSignifiesExhaustive {
-		_ = a.Flags.Set(exhaustivepass.DefaultSignifiesExhaustiveFlag, "true")
+		_ = a.Flags.Set("d", "true")
 	}
 	if s.IgnoreEnumMembers != "" {
-		_ = a.Flags.Set(exhaustivepass.IgnoreEnumMembersFlag, s.IgnoreEnumMembers)
+		_ = a.Flags.Set("constignore", s.IgnoreEnumMembers)
 	}
 	if s.IgnoreEnumTypes != "" {
-		_ = a.Flags.Set(exhaustivepass.IgnoreEnumTypesFlag, s.IgnoreEnumTypes)
+		_ = a.Flags.Set("typeignore", s.IgnoreEnumTypes)
 	}
 	if s.PackageScopeOnly {
-		_ = a.Flags.Set(exhaustivepass.PackageScopeOnlyFlag, "true")
+		_ = enumeratedpass.Analyzer.Flags.Set("p", "true")
 	}
-	if s.ExplicitExhaustiveMap {
-		_ = a.Flags.Set(exhaustivepass.ExplicitExhaustiveMapFlag, "true")
-	}
-	if s.ExplicitExhaustiveSwitch {
-		_ = a.Flags.Set(exhaustivepass.ExplicitExhaustiveSwitchFlag, "true")
+	if exhaustiveAllCheckedExplicit(s) {
+		_ = a.Flags.Set("e", "true")
+	} else {
+		_ = a.Flags.Set("e", "false")
 	}
 	if s.DefaultCaseRequired {
-		_ = a.Flags.Set(exhaustivepass.DefaultCaseRequiredFlag, "true")
+		_ = a.Flags.Set("defrequire", "true")
 	}
 	return []*analysis.Analyzer{a}
+}
+
+// exhaustiveAllCheckedExplicit reports whether every enabled check element in
+// s is covered by its corresponding ExplicitExhaustive* toggle. Upstream
+// exhaustive v0.18.0 unified explicit-exhaustive-switch and
+// explicit-exhaustive-map into a single global -e flag; enabling -e when only
+// one toggle is set would silently disable checking on other enabled kinds.
+func exhaustiveAllCheckedExplicit(s *config.ExhaustiveSettings) bool {
+	checks := s.Check
+	if len(checks) == 0 {
+		checks = []string{"switch"}
+	}
+	for _, elem := range checks {
+		switch elem {
+		case "switch", "typeswitch":
+			if !s.ExplicitExhaustiveSwitch {
+				return false
+			}
+		case "map", "mapliteral":
+			if !s.ExplicitExhaustiveMap {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // wireForbidigo translates ForbidigoSettings to a fresh

@@ -207,32 +207,126 @@ func TestPolyBatchA_Exhaustive_AppliesFlags(t *testing.T) {
 	cfg.Linters.Settings.Exhaustive.Check = []string{"switch", "map"}
 	cfg.Linters.Settings.Exhaustive.DefaultSignifiesExhaustive = true
 	cfg.Linters.Settings.Exhaustive.IgnoreEnumMembers = "^Default.*"
+	cfg.Linters.Settings.Exhaustive.IgnoreEnumTypes = "^Skip.*"
 	cfg.Linters.Settings.Exhaustive.PackageScopeOnly = true
+	cfg.Linters.Settings.Exhaustive.ExplicitExhaustiveSwitch = true
+	cfg.Linters.Settings.Exhaustive.ExplicitExhaustiveMap = true
+	cfg.Linters.Settings.Exhaustive.DefaultCaseRequired = true
 
 	reg, _, err := Build(cfg)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 
+	var seen bool
 	for _, r := range reg.Enabled() {
 		if r.Name != "exhaustive" {
 			continue
 		}
+		seen = true
 		if r.Analyzer == nil {
 			t.Fatal("exhaustive Analyzer is nil")
 		}
-		if f := r.Analyzer.Flags.Lookup("check"); f == nil || f.Value.String() != "switch,map" {
-			t.Errorf("check = %v, want switch,map", f)
+		if f := r.Analyzer.Flags.Lookup("check"); f == nil || f.Value.String() != "switch,mapliteral" {
+			t.Errorf("check = %v, want switch,mapliteral", f)
 		}
-		if f := r.Analyzer.Flags.Lookup("default-signifies-exhaustive"); f == nil || f.Value.String() != "true" {
-			t.Errorf("default-signifies-exhaustive = %v, want true", f)
+		if f := r.Analyzer.Flags.Lookup("d"); f == nil || f.Value.String() != "true" {
+			t.Errorf("d = %v, want true", f)
 		}
-		if f := r.Analyzer.Flags.Lookup("ignore-enum-members"); f == nil || f.Value.String() != "^Default.*" {
-			t.Errorf("ignore-enum-members = %v, want ^Default.*", f)
+		if f := r.Analyzer.Flags.Lookup("constignore"); f == nil || !strings.Contains(f.Value.String(), "^Default.*") {
+			t.Errorf("constignore = %v, want to contain ^Default.*", f)
 		}
-		if f := r.Analyzer.Flags.Lookup("package-scope-only"); f == nil || f.Value.String() != "true" {
-			t.Errorf("package-scope-only = %v, want true", f)
+		if f := r.Analyzer.Flags.Lookup("typeignore"); f == nil || !strings.Contains(f.Value.String(), "^Skip.*") {
+			t.Errorf("typeignore = %v, want to contain ^Skip.*", f)
 		}
+		if f := r.Analyzer.Flags.Lookup("e"); f == nil || f.Value.String() != "true" {
+			t.Errorf("e = %v, want true", f)
+		}
+		if f := r.Analyzer.Flags.Lookup("defrequire"); f == nil || f.Value.String() != "true" {
+			t.Errorf("defrequire = %v, want true", f)
+		}
+		var foundEnumerated bool
+		for _, req := range r.Analyzer.Requires {
+			if req.Name != "enumerated" {
+				continue
+			}
+			foundEnumerated = true
+			if f := req.Flags.Lookup("p"); f == nil || f.Value.String() != "true" {
+				t.Errorf("enumerated -p = %v, want true", f)
+			}
+		}
+		if !foundEnumerated {
+			t.Error("exhaustive Analyzer missing required enumerated analyzer")
+		}
+	}
+	if !seen {
+		t.Error("exhaustive missing from Enabled()")
+	}
+}
+
+// TestPolyBatchA_Exhaustive_ExplicitFlagIsFailSafe verifies that the unified
+// v0.18.0 -e flag is only enabled when every checked construct has its
+// corresponding ExplicitExhaustive* setting enabled.
+func TestPolyBatchA_Exhaustive_ExplicitFlagIsFailSafe(t *testing.T) {
+	cases := []struct {
+		name           string
+		check          []string
+		explicitSwitch bool
+		explicitMap    bool
+		wantE          string
+	}{
+		{
+			name:           "default switch with explicit-switch enables -e",
+			explicitSwitch: true,
+			wantE:          "true",
+		},
+		{
+			name:        "default switch with only explicit-map keeps -e false",
+			explicitMap: true,
+			wantE:       "false",
+		},
+		{
+			name:           "switch+map with only explicit-switch keeps -e false",
+			check:          []string{"switch", "map"},
+			explicitSwitch: true,
+			wantE:          "false",
+		},
+		{
+			name:           "switch+map with both toggles enables -e",
+			check:          []string{"switch", "map"},
+			explicitSwitch: true,
+			explicitMap:    true,
+			wantE:          "true",
+		},
+		{
+			name:        "map-only with explicit-map enables -e",
+			check:       []string{"map"},
+			explicitMap: true,
+			wantE:       "true",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.NewDefault()
+			cfg.Linters.Default = "none"
+			cfg.Linters.Enable = []string{"exhaustive"}
+			cfg.Linters.Settings.Exhaustive.Check = tc.check
+			cfg.Linters.Settings.Exhaustive.ExplicitExhaustiveSwitch = tc.explicitSwitch
+			cfg.Linters.Settings.Exhaustive.ExplicitExhaustiveMap = tc.explicitMap
+
+			reg, _, err := Build(cfg)
+			if err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			for _, r := range reg.Enabled() {
+				if r.Name != "exhaustive" {
+					continue
+				}
+				if f := r.Analyzer.Flags.Lookup("e"); f == nil || f.Value.String() != tc.wantE {
+					t.Errorf("e = %v, want %s", f, tc.wantE)
+				}
+			}
+		})
 	}
 }
 

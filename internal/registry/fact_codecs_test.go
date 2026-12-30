@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/gob"
 	"fmt"
-	"go/token"
 	"reflect"
 	"slices"
 	"testing"
@@ -30,16 +29,6 @@ func fieldNames(rt reflect.Type) []string {
 // reflective codecs depend on. If a dependency bump changes them,
 // update fact_codecs.go (and this test) so no field is dropped.
 func TestFactCodecs_UpstreamShape(t *testing.T) {
-	members := exhaustiveFactType.Elem().Field(0)
-	if got, want := fieldNames(exhaustiveFactType.Elem()), []string{"Members struct"}; !slices.Equal(got, want) {
-		t.Errorf("exhaustive fact fields = %v, want %v", got, want)
-	}
-	if got, want := fieldNames(members.Type), []string{
-		"Names slice", "NameToPos map", "NameToValue map", "ValueToNames map",
-	}; !slices.Equal(got, want) {
-		t.Errorf("exhaustive enumMembers fields = %v, want %v", got, want)
-	}
-
 	if k := contextcheckFactType.Elem().Kind(); k != reflect.Map {
 		t.Fatalf("contextcheck fact kind = %s, want map", k)
 	}
@@ -48,28 +37,6 @@ func TestFactCodecs_UpstreamShape(t *testing.T) {
 	}; !slices.Equal(got, want) {
 		t.Errorf("contextcheck resInfo fields = %v, want %v", got, want)
 	}
-}
-
-// newExhaustiveFact builds an enumMembersFact with n members (two of
-// which share a value) via reflection, since the type is unexported.
-func newExhaustiveFact(n int) analysis.Fact {
-	fact := reflect.New(exhaustiveFactType.Elem())
-	m := fact.Elem().FieldByName("Members")
-	names := m.FieldByName("Names")
-	pos, val, v2n := makeMap(m.FieldByName("NameToPos")), makeMap(m.FieldByName("NameToValue")), makeMap(m.FieldByName("ValueToNames"))
-	for i := range n {
-		name := fmt.Sprintf("M%02d", i)
-		value := reflect.ValueOf(fmt.Sprint(i % (n - 1))).Convert(val.Type().Elem())
-		names.Set(reflect.Append(names, reflect.ValueOf(name)))
-		pos.SetMapIndex(reflect.ValueOf(name), reflect.ValueOf(token.Pos(100+i)))
-		val.SetMapIndex(reflect.ValueOf(name), value)
-		prev := v2n.MapIndex(value)
-		if !prev.IsValid() {
-			prev = reflect.ValueOf([]string(nil))
-		}
-		v2n.SetMapIndex(value, reflect.Append(prev, reflect.ValueOf(name)))
-	}
-	return fact.Interface().(analysis.Fact)
 }
 
 // newContextcheckFact builds a ctxFact with n entries via reflection.
@@ -116,7 +83,6 @@ func TestFactCodecs_RoundTripDeterministic(t *testing.T) {
 		toWire   func(analysis.Fact) analysis.Fact
 		fromWire func(analysis.Fact) analysis.Fact
 	}{
-		{"exhaustive", newExhaustiveFact(24), exhaustiveToWire, exhaustiveFromWire},
 		{"contextcheck", newContextcheckFact(24), contextcheckToWire, contextcheckFromWire},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

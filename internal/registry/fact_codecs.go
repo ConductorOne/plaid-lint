@@ -5,120 +5,35 @@
 package registry
 
 import (
-	"go/token"
 	"reflect"
 	"slices"
 
 	contextcheckpass "github.com/kkHAIKE/contextcheck"
-	exhaustivepass "github.com/nishanths/exhaustive"
 	"golang.org/x/tools/go/analysis"
 
 	"github.com/conductorone/plaid-lint/internal/gopls/facts"
 )
 
 // Upstream fact types whose gob encoding is nondeterministic because
-// they hold maps (gob iterates maps in random order). Both types are
-// unexported upstream, so the codecs below reach their fields by
-// reflection and swap them for sorted-slice wire values when a fact
-// set is serialized. TestFactCodecs_* pin the upstream field sets so
+// they hold maps (gob iterates maps in random order). The type is
+// unexported upstream, so the codec below reaches its fields by
+// reflection and swaps them for sorted-slice wire values when a fact
+// set is serialized. TestFactCodecs_* pins the upstream field set so
 // a dependency bump that adds a field fails loudly instead of
 // silently dropping it on the wire.
 //
-//   - exhaustive: *enumMembersFact{Members enumMembers{Names []string;
-//     NameToPos map[string]token.Pos; NameToValue
-//     map[string]constantValue; ValueToNames map[constantValue][]string}}
 //   - contextcheck: *ctxFact (map[string]resInfo{Valid bool; Funcs
 //     []string; ReqCtx bool; Skip bool; EntryType entryType})
 var (
-	exhaustiveFact   = exhaustivepass.Analyzer.FactTypes[0]
-	contextcheckFact = contextcheckpass.NewAnalyzer(contextcheckpass.Configuration{}).FactTypes[0]
-
-	exhaustiveFactType   = reflect.TypeOf(exhaustiveFact)
+	contextcheckFact     = contextcheckpass.NewAnalyzer(contextcheckpass.Configuration{}).FactTypes[0]
 	contextcheckFactType = reflect.TypeOf(contextcheckFact)
 )
 
 func init() {
-	facts.RegisterWireCodec(exhaustiveFact, (*exhaustiveFactWire)(nil), facts.WireCodec{
-		ToWire:   exhaustiveToWire,
-		FromWire: exhaustiveFromWire,
-	})
 	facts.RegisterWireCodec(contextcheckFact, (*contextcheckFactWire)(nil), facts.WireCodec{
 		ToWire:   contextcheckToWire,
 		FromWire: contextcheckFromWire,
 	})
-}
-
-// exhaustiveFactWire is the serialized form of exhaustive's
-// enumMembersFact: each map flattened into a slice sorted by key.
-// A nil and an empty map both encode as an empty slice and decode as
-// nil, which is what gob itself does for an empty map.
-type exhaustiveFactWire struct {
-	Names        []string
-	NameToPos    []exhaustiveNamePos
-	NameToValue  []exhaustiveNameValue
-	ValueToNames []exhaustiveValueNames
-}
-
-type exhaustiveNamePos struct {
-	Name string
-	Pos  token.Pos
-}
-
-type exhaustiveNameValue struct {
-	Name, Value string
-}
-
-type exhaustiveValueNames struct {
-	Value string
-	Names []string
-}
-
-func (*exhaustiveFactWire) AFact() {}
-
-func exhaustiveToWire(f analysis.Fact) analysis.Fact {
-	m := reflect.ValueOf(f).Elem().FieldByName("Members")
-	w := &exhaustiveFactWire{Names: m.FieldByName("Names").Interface().([]string)}
-	for _, k := range sortedMapKeys(m.FieldByName("NameToPos")) {
-		v := m.FieldByName("NameToPos").MapIndex(k)
-		w.NameToPos = append(w.NameToPos, exhaustiveNamePos{Name: k.String(), Pos: token.Pos(v.Int())})
-	}
-	for _, k := range sortedMapKeys(m.FieldByName("NameToValue")) {
-		v := m.FieldByName("NameToValue").MapIndex(k)
-		w.NameToValue = append(w.NameToValue, exhaustiveNameValue{Name: k.String(), Value: v.String()})
-	}
-	for _, k := range sortedMapKeys(m.FieldByName("ValueToNames")) {
-		v := m.FieldByName("ValueToNames").MapIndex(k)
-		w.ValueToNames = append(w.ValueToNames, exhaustiveValueNames{Value: k.String(), Names: v.Interface().([]string)})
-	}
-	return w
-}
-
-func exhaustiveFromWire(f analysis.Fact) analysis.Fact {
-	w := f.(*exhaustiveFactWire)
-	fact := reflect.New(exhaustiveFactType.Elem())
-	m := fact.Elem().FieldByName("Members")
-	m.FieldByName("Names").Set(reflect.ValueOf(w.Names))
-	if len(w.NameToPos) > 0 {
-		mp := makeMap(m.FieldByName("NameToPos"))
-		for _, e := range w.NameToPos {
-			mp.SetMapIndex(reflect.ValueOf(e.Name), reflect.ValueOf(e.Pos))
-		}
-	}
-	if len(w.NameToValue) > 0 {
-		mp := makeMap(m.FieldByName("NameToValue"))
-		vt := mp.Type().Elem()
-		for _, e := range w.NameToValue {
-			mp.SetMapIndex(reflect.ValueOf(e.Name), reflect.ValueOf(e.Value).Convert(vt))
-		}
-	}
-	if len(w.ValueToNames) > 0 {
-		mp := makeMap(m.FieldByName("ValueToNames"))
-		kt := mp.Type().Key()
-		for _, e := range w.ValueToNames {
-			mp.SetMapIndex(reflect.ValueOf(e.Value).Convert(kt), reflect.ValueOf(e.Names))
-		}
-	}
-	return fact.Interface().(analysis.Fact)
 }
 
 // contextcheckFactWire is the serialized form of contextcheck's
