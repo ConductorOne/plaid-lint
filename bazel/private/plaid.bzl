@@ -684,7 +684,11 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, transi
     # which also includes the tool; count it too, so the tier compared
     # against the tag is the one Bazel computes (barring tool runfiles,
     # which can only matter within a few inputs of a tier boundary).
-    execution_requirements.update(_memory_requirements(env.memory_overrides, memory_scope, len(direct_inputs) + 1))
+    # Only flatten the depset when a memory-override tag is actually
+    # present on this target, avoiding Starlark flattening on the
+    # common path.
+    if env.memory_overrides:
+        execution_requirements.update(_memory_requirements(env.memory_overrides, memory_scope, len(inputs.to_list()) + 1))
 
     ctx.actions.run(
         mnemonic = "PlaidLint",
