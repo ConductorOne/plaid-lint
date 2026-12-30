@@ -62,6 +62,11 @@ PlaidFactsInfo = provider(
                   "compiler (a cgo archive in a cgo-enabled build).",
         "by_key_export": "dict[string, File]: .plaidexport files keyed " +
                          "like by_key, for the same set of packages.",
+        "transitive_facts": "depset[struct(key, file)]: transitive " +
+                            "(pkg_key, .plaidfacts File) entries for " +
+                            "shallow fact decoding.",
+        "transitive_fact_files": "depset[File]: transitive .plaidfacts " +
+                                 "Files for PlaidLint action inputs.",
     },
 )
 
@@ -253,16 +258,23 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
     # its compiled .x.
     by_key = {}
     by_key_export = {}
+    transitive_facts_depsets = []
+    transitive_fact_files_depsets = []
     for attr_name in _DEP_ATTRS:
         lifted = attr_name in _LIFTED_ATTRS
         for dep in _dep_targets(ctx, attr_name):
             if PlaidFactsInfo not in dep:
                 continue
+            info = dep[PlaidFactsInfo]
             if lifted or GoArchive not in dep:
-                by_key.update(dep[PlaidFactsInfo].by_key)
-                by_key_export.update(dep[PlaidFactsInfo].by_key_export)
+                by_key.update(info.by_key)
+                by_key_export.update(info.by_key_export)
             if GoArchive in dep:
                 _record_dep(by_key, by_key_export, dep)
+            transitive_facts_depsets.append(info.transitive_facts)
+            transitive_fact_files_depsets.append(info.transitive_fact_files)
+    dep_transitive_facts = depset(transitive = transitive_facts_depsets)
+    dep_transitive_fact_files = depset(transitive = transitive_fact_files_depsets)
 
     transitive_reports = []
     for attr_name in _DEP_ATTRS:
@@ -275,12 +287,14 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
         # _DEP_ATTRS edge) lints nothing itself; it forwards the maps
         # an archive lifting it needs, and its deps' reports.
         providers = []
-        if by_key or by_key_export:
+        if by_key or by_key_export or transitive_facts_depsets:
             providers.append(PlaidFactsInfo(
                 facts = None,
                 by_key = by_key,
                 export = None,
                 by_key_export = by_key_export,
+                transitive_facts = dep_transitive_facts,
+                transitive_fact_files = dep_transitive_fact_files,
             ))
         if transitive_reports:
             providers.append(PlaidLintInfo(
@@ -336,7 +350,20 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
     # closure live outside deps/embed).
     main = None
     if ctx.rule.kind != "go_test":
-        main = _lint_archive(env, target, archive, base_name, by_key, by_key_export, "")
+        # go_binary (package main) cannot be imported by any downstream
+        # target, so writing deep gc export data (.plaidexport) is wasted.
+        main = _lint_archive(
+            env,
+            target,
+            archive,
+            base_name,
+            by_key,
+            by_key_export,
+            dep_transitive_facts,
+            dep_transitive_fact_files,
+            "",
+            emit_export = ctx.rule.kind != "go_binary",
+        )
     if main:
         lints.append(main)
 
@@ -376,17 +403,46 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
                 internal.append(d)
         test_by_key = dict(by_key)
         test_by_key_export = dict(by_key_export)
+        internal_fact_overrides = {}
+        # Only emit .plaidexport on an internal test archive when an
+        # external (package foo_test) archive exists to import it;
+        # external test archives themselves are never imported.
         for i, d in enumerate(internal):
             suffix = ".internal" if i == 0 else ".internal.%d" % i
-            res = _lint_archive(env, target, d, base_name + suffix, test_by_key, test_by_key_export, "internal")
+            res = _lint_archive(
+                env,
+                target,
+                d,
+                base_name + suffix,
+                test_by_key,
+                test_by_key_export,
+                dep_transitive_facts,
+                dep_transitive_fact_files,
+                "internal",
+                emit_export = bool(external),
+            )
             if res:
                 lints.append(res)
-                test_by_key[_pkg_key(d.data)] = res.facts
+                k = _pkg_key(d.data)
+                test_by_key[k] = res.facts
+                internal_fact_overrides[k] = res.facts
                 if res.export:
-                    test_by_key_export[_pkg_key(d.data)] = res.export
+                    test_by_key_export[k] = res.export
         for i, d in enumerate(external):
             suffix = ".xtest" if i == 0 else ".xtest.%d" % i
-            res = _lint_archive(env, target, d, base_name + suffix, test_by_key, test_by_key_export, "xtest")
+            res = _lint_archive(
+                env,
+                target,
+                d,
+                base_name + suffix,
+                test_by_key,
+                test_by_key_export,
+                dep_transitive_facts,
+                dep_transitive_fact_files,
+                "xtest",
+                fact_overrides = internal_fact_overrides,
+                emit_export = False,
+            )
             if res:
                 lints.append(res)
 
@@ -419,12 +475,16 @@ def _plaid_lint_aspect_impl(target, ctx, config, module_path, facts_only, no_val
     )
 
     primary = main if main else lints[0]
+    own_fact_entries = [struct(key = primary.package, file = primary.facts)] if primary.facts else []
+    own_fact_files = [primary.facts] if primary.facts else []
     providers = [
         PlaidFactsInfo(
             facts = primary.facts,
             by_key = by_key,
             export = primary.export,
             by_key_export = by_key_export,
+            transitive_facts = depset(direct = own_fact_entries, transitive = transitive_facts_depsets),
+            transitive_fact_files = depset(direct = own_fact_files, transitive = transitive_fact_files_depsets),
         ),
         PlaidLintInfo(
             reports = reports,
@@ -482,7 +542,10 @@ def _is_cgo_archive(env, archive):
     fails, so its export data must come from the compiler."""
     return not env.go.mode.pure and getattr(archive.source, "cgo", False)
 
-def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory_scope):
+def _format_fact_entry(entry):
+    return "%s=%s" % (entry.key, entry.file.path)
+
+def _lint_archive(env, target, archive, base_name, by_key, by_key_export, transitive_facts, transitive_fact_files, memory_scope, fact_overrides = {}, emit_export = True):
     """Emits the PlaidLint action for one GoArchive. Returns a struct
     (facts, sarif, export, mode, package) or None when the archive has
     nothing to lint. export is None for cgo archives in a cgo build.
@@ -501,6 +564,7 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
     sarif_out = ctx.actions.declare_file(base_name + ".plaid.sarif")
     cfg_out = ctx.actions.declare_file(base_name + ".plaid-unit.json")
     importcfg_out = ctx.actions.declare_file(base_name + ".plaid-importcfg")
+    facts_manifest_out = ctx.actions.declare_file(base_name + ".plaid-facts-manifest")
 
     # Scope: external-repo and main-repository vendored packages plus
     # configured prefix matches run facts_only — their facts feed importers,
@@ -557,10 +621,17 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
             dep_inputs.append(dep_export)
             if ddata.importmap and ddata.importmap != ddata.importpath:
                 importcfg_lines.append("importmap %s=%s" % (ddata.importpath, ddata.importmap))
-        if key in by_key:
+        if key in fact_overrides:
+            dep_facts[key] = fact_overrides[key].path
+            dep_inputs.append(fact_overrides[key])
+        elif key in by_key:
             dep_facts[key] = by_key[key].path
             dep_inputs.append(by_key[key])
     ctx.actions.write(importcfg_out, "\n".join(importcfg_lines) + "\n")
+
+    manifest_args = ctx.actions.args()
+    manifest_args.add_all(transitive_facts, map_each = _format_fact_entry)
+    ctx.actions.write(output = facts_manifest_out, content = manifest_args)
 
     unit_cfg = {
         "schema": 1,
@@ -574,10 +645,12 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
         "deps": {
             "importcfg": importcfg_out.path,
             "facts": dep_facts,
+            "facts_manifest": facts_manifest_out.path,
             "stdlib_dir": env.stdlib_dir,
         },
         "analysis": {
             "mode": mode,
+            "shallow_facts": True,
         },
         "out": {
             "facts": facts_out.path,
@@ -585,7 +658,7 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
         },
     }
     export_out = None
-    if not _is_cgo_archive(env, archive):
+    if emit_export and not _is_cgo_archive(env, archive):
         export_out = ctx.actions.declare_file(base_name + ".plaidexport")
         unit_cfg["out"]["export"] = export_out.path
 
@@ -614,9 +687,10 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
         unit_cfg["module"] = {"path": env.module_path}
     ctx.actions.write(cfg_out, json.encode(unit_cfg))
 
-    inputs = list(srcs) + dep_inputs + env.stdlib_inputs + [cfg_out, importcfg_out]
+    direct_inputs = list(srcs) + dep_inputs + env.stdlib_inputs + [cfg_out, importcfg_out, facts_manifest_out]
     if env.config:
-        inputs.extend(env.config.files.to_list())
+        direct_inputs.extend(env.config.files.to_list())
+    inputs = depset(direct = direct_inputs, transitive = [transitive_fact_files])
 
     # NOTE: no supports-path-mapping here — the unit.json and
     # importcfg CONTENTS embed configuration-full paths that Bazel's
@@ -649,7 +723,11 @@ def _lint_archive(env, target, archive, base_name, by_key, by_key_export, memory
     # which also includes the tool; count it too, so the tier compared
     # against the tag is the one Bazel computes (barring tool runfiles,
     # which can only matter within a few inputs of a tier boundary).
-    execution_requirements.update(_memory_requirements(env.memory_overrides, memory_scope, len(inputs) + 1))
+    # Only flatten the depset when a memory-override tag is actually
+    # present on this target, avoiding Starlark flattening on the
+    # common path.
+    if env.memory_overrides:
+        execution_requirements.update(_memory_requirements(env.memory_overrides, memory_scope, len(inputs.to_list()) + 1))
 
     ctx.actions.run(
         mnemonic = "PlaidLint",

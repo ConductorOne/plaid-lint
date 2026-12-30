@@ -54,3 +54,10 @@ var WireType = facts.WireType
 // fact encoding does not depend on process history. See the forked
 // package's docs.
 var PinTypeIDs = facts.PinTypeIDs
+
+// GobFacts is the pre-decoded form of a serialized fact blob.
+type GobFacts = facts.GobFacts
+
+// DecodeGobFacts gob-decodes a serialized fact blob produced by
+// Set.Encode or Set.EncodeShallow.
+var DecodeGobFacts = facts.DecodeGobFacts

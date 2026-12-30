@@ -428,3 +428,26 @@ func TestComputeKey_StdlibSymlinkRetarget(t *testing.T) {
 		t.Errorf("key unchanged after retargeting a declared symlink (%s)", before)
 	}
 }
+
+func TestComputeKey_FactsManifestInvalidatesKey(t *testing.T) {
+	f := newFixture(t)
+	indirectFacts := filepath.Join(f.dir, "dep", "indirect.plaidfacts")
+	if err := os.WriteFile(indirectFacts, []byte("PLF\x01v1\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(f.dir, "facts.manifest")
+	if err := os.WriteFile(manifest, []byte("example.com/fix/indirect="+indirectFacts+"\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.Deps.FactsManifest = manifest
+	f.cfg.Analysis.ShallowFacts = true
+	f.writeCfg(t)
+
+	before := f.key(t)
+	if err := os.WriteFile(indirectFacts, []byte("PLF\x01v2\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if after := f.key(t); after == before {
+		t.Errorf("key unchanged after modifying manifest-referenced .plaidfacts (%s)", before)
+	}
+}

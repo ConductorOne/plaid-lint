@@ -124,6 +124,12 @@ plaid-lint unit --worker     # Bazel persistent-worker JSON protocol
   `go list -export` archive) or a dependency's `out.export`; `deps.stdlib_dir` resolves
   std imports from a `<goos>_<goarch>/<importpath>.a` tree, either a compiled stdlib or the
   output of `plaid-lint stdlib`.
+- `deps.facts_manifest` (optional) names a newline-delimited `<importpath>=<file>` file of
+  dependency `.plaidfacts` paths (entries in `deps.facts` take precedence on duplicate keys).
+  With `analysis.shallow_facts: true`, each package encodes only its own facts (`EncodeShallow`)
+  and decodes facts for every direct and indirect package loaded during type-checking; callers
+  enabling `shallow_facts` must supply transitive dependency `.plaidfacts` via `deps.facts`
+  and/or `deps.facts_manifest`.
 - `out.export` (optional, `full` and `facts_only`) receives the package's deep gc export data,
   so dependents can type-check against it instead of compiling the package.
 - `plaid-lint stdlib --goroot DIR --goos OS --goarch ARCH --out DIR [FILE...]` type-checks an
