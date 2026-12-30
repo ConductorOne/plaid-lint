@@ -187,6 +187,12 @@ func TestBatch1_Predeclared_AppliesFlags(t *testing.T) {
 		if got := ignFlag.Value.String(); !strings.Contains(got, "new") || !strings.Contains(got, "len") {
 			t.Errorf("ignore flag = %q, want to contain 'new' and 'len'", got)
 		}
+		if f := r.Analyzer.Flags.Lookup("q"); f == nil || f.Value.String() != "true" {
+			t.Errorf("q flag = %v, want true", f)
+		}
+		if f := r.Analyzer.Flags.Lookup("mode"); f == nil || !strings.Contains(f.Value.String(), "d") {
+			t.Errorf("mode flag = %v, want to contain 'd'", f)
+		}
 	}
 	if !seen {
 		t.Error("predeclared missing from Enabled()")

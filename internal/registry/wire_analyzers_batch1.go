@@ -116,20 +116,27 @@ func wireAnalyzerFnsBatch1(c *catalog) {
 
 	wireNativeFn(c, "predeclared", func(cfg any) []*analysis.Analyzer {
 		// predeclared's Analyzer is package-level with flag-bound
-		// global vars (fIgnore, fQualified). Calling Flags.Set
-		// mutates those globals — fine for a single Build, but
-		// concurrent Builds with different predeclared settings would
-		// race.
+		// global vars (fIgnore, fField, fModes, fPkgLevel). Calling
+		// Flags.Set mutates those globals — fine for a single Build,
+		// but concurrent Builds with different predeclared settings
+		// would race.
+		//
+		// As of v0.4.0, predeclared reads pass.TypesInfo.Defs and
+		// pass.TypesInfo.Implicits, so it is no longer SyntaxOnly.
+		// Upstream's -q flag (analyze fields and method names) only
+		// takes effect when -mode includes 'd', so Qualified sets
+		// both -q=true and -mode=d (appended to the default 's').
 		a := predeclaredpass.Analyzer
 		if s, ok := cfg.(*config.PredeclaredSettings); ok && s != nil {
 			if v := joinComma(s.Ignore); v != "" {
-				_ = a.Flags.Set(predeclaredpass.IgnoreFlag, v)
+				_ = a.Flags.Set("ignore", v)
 			}
 			if s.Qualified {
-				_ = a.Flags.Set(predeclaredpass.QualifiedFlag, "true")
+				_ = a.Flags.Set("q", "true")
+				_ = a.Flags.Set("mode", "d")
 			}
 		}
-		return []*analysis.Analyzer{analyzers.RegisterSyntaxOnly(a, 1)}
+		return []*analysis.Analyzer{a}
 	})
 
 	wireNativeFn(c, "tparallel", func(_ any) []*analysis.Analyzer {
