@@ -36,8 +36,9 @@ import (
 // own analyzer name — e.g. staticcheck's SA1000 — matching the engine's
 // convention of reporting the analyzer name for family members).
 type analyzerEntry struct {
-	linter   string
-	analyzer *analysis.Analyzer
+	linter    string
+	analyzer  *analysis.Analyzer
+	factsOnly bool // execute for exported facts only; never collect diagnostics
 }
 
 // execResult is what runAnalyzers hands back to the orchestrator.
@@ -119,7 +120,7 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 				register(analyzerEntry{linter: req.Name, analyzer: req}, false)
 			}
 		}
-		if root {
+		if root && !e.factsOnly {
 			act.root = true
 			// Roots win the attribution: an analyzer first seen as a
 			// requirement can later be promoted to a root, and the

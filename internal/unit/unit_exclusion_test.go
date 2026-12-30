@@ -56,20 +56,22 @@ func TestPruneExcludedRoots_SkipsFactlessAndPromotesFactProducers(t *testing.T) 
 	}
 	got := pruneExcludedRoots(roots, filter, []string{"/repo/pkg/a/a_test.go"})
 
-	names := make(map[string]bool, len(got))
+	byName := make(map[string]analyzerEntry, len(got))
 	for _, r := range got {
-		names[r.analyzer.Name] = true
+		byName[r.analyzer.Name] = r
 	}
-	if names["gosec"] {
+	if _, ok := byName["gosec"]; ok {
 		t.Error("expected excluded fact-less root gosec to be pruned")
 	}
-	if !names["factprod"] {
+	if fp, ok := byName["factprod"]; !ok {
 		t.Error("expected transitive fact producer factprod to be promoted")
+	} else if !fp.factsOnly {
+		t.Error("expected promoted fact producer factprod to have factsOnly=true")
 	}
-	if !names["unused"] {
+	if _, ok := byName["unused"]; !ok {
 		t.Error("expected fact-producing root unused to be retained")
 	}
-	if !names["errcheck"] {
+	if _, ok := byName["errcheck"]; !ok {
 		t.Error("expected non-excluded root errcheck to be retained")
 	}
 }

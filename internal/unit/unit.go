@@ -257,6 +257,7 @@ func pruneExcludedRoots(roots []analyzerEntry, filter *exclusion.Filter, goFiles
 	for _, fp := range factProducers(dropped) {
 		if !present[fp.analyzer] {
 			present[fp.analyzer] = true
+			fp.factsOnly = true
 			out = append(out, fp)
 		}
 	}

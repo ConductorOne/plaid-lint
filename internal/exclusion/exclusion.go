@@ -330,10 +330,10 @@ func (f *Filter) Apply(diags []output.Diagnostic) []output.Diagnostic {
 }
 
 // ExcludesAllFiles reports whether every compiled file in a package is
-// suppressed by a file-wide exclusion. It deliberately considers only target
-// scope, global path rules, and generated-file detection. Per-issue rules,
-// nolint directives, and diagnostic-specific filters require analyzer output
-// and therefore cannot safely exclude an analysis root in advance.
+// suppressed by a file-wide exclusion (target scope, global path rules,
+// and generated-file detection). For per-linter pre-filtering that also
+// honors pure path/linter rules without text or source predicates, see
+// ExcludesAllFilesForLinter.
 func (f *Filter) ExcludesAllFiles(paths []string) bool {
 	if f == nil || len(paths) == 0 {
 		return false
@@ -454,7 +454,10 @@ func (f *Filter) dropDiagnostic(d output.Diagnostic) bool {
 // predicate).
 //
 // Callers can use this to skip fact-less analyzers before running them
-// when all files in a package are unconditionally excluded.
+// when all files in a package are unconditionally excluded. Matching
+// runs against the package's source filenames (not post-hoc
+// fset.Position), so diagnostics remapped via //line directives or
+// emitted with token.NoPos are assumed to belong to their source file.
 func (f *Filter) ExcludesFileForLinter(linter, filename string) bool {
 	if f == nil || filename == "" {
 		return false
