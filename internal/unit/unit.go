@@ -104,7 +104,10 @@ func Run(ctx context.Context, cfg *Config, golangci *config.Config, reg *registr
 		} else {
 			roots, skipped := selectRoots(reg, golangci, cfg.EffectiveMode())
 			res.Warnings = append(res.Warnings, skipped...)
-			er, err := runAnalyzers(ctx, cfg, cp, roots)
+			if cfg.EffectiveMode() == ModeFull && filter != nil {
+				roots = pruneExcludedRoots(roots, filter, cp.goFiles)
+			}
+			er, err := runAnalyzers(ctx, cfg, cp, roots, filter)
 			if err != nil {
 				return nil, err
 			}
@@ -223,6 +226,40 @@ func factProducers(roots []analyzerEntry) []analyzerEntry {
 	}
 	for _, r := range roots {
 		walk(r.analyzer)
+	}
+	return out
+}
+
+// pruneExcludedRoots drops fact-less root analyzers whose diagnostics
+// are unconditionally excluded on every file in goFiles, while
+// promoting any transitive fact-producing Requirements so the exported
+// fact set stays identical to an unpruned run.
+func pruneExcludedRoots(roots []analyzerEntry, filter *exclusion.Filter, goFiles []string) []analyzerEntry {
+	if filter == nil || len(goFiles) == 0 {
+		return roots
+	}
+	out := make([]analyzerEntry, 0, len(roots))
+	var dropped []analyzerEntry
+	for _, r := range roots {
+		if len(r.analyzer.FactTypes) == 0 && filter.ExcludesAllFilesForLinter(r.linter, goFiles) {
+			dropped = append(dropped, r)
+			continue
+		}
+		out = append(out, r)
+	}
+	if len(dropped) == 0 {
+		return roots
+	}
+	present := make(map[*analysis.Analyzer]bool, len(out))
+	for _, r := range out {
+		present[r.analyzer] = true
+	}
+	for _, fp := range factProducers(dropped) {
+		if !present[fp.analyzer] {
+			present[fp.analyzer] = true
+			fp.factsOnly = true
+			out = append(out, fp)
+		}
 	}
 	return out
 }

@@ -330,10 +330,10 @@ func (f *Filter) Apply(diags []output.Diagnostic) []output.Diagnostic {
 }
 
 // ExcludesAllFiles reports whether every compiled file in a package is
-// suppressed by a file-wide exclusion. It deliberately considers only target
-// scope, global path rules, and generated-file detection. Per-issue rules,
-// nolint directives, and diagnostic-specific filters require analyzer output
-// and therefore cannot safely exclude an analysis root in advance.
+// suppressed by a file-wide exclusion (target scope, global path rules,
+// and generated-file detection). For per-linter pre-filtering that also
+// honors pure path/linter rules without text or source predicates, see
+// ExcludesAllFilesForLinter.
 func (f *Filter) ExcludesAllFiles(paths []string) bool {
 	if f == nil || len(paths) == 0 {
 		return false
@@ -445,6 +445,50 @@ func (f *Filter) dropDiagnostic(d output.Diagnostic) bool {
 		}
 	}
 	return false
+}
+
+// ExcludesFileForLinter reports whether every diagnostic emitted by
+// linter on filename would be dropped by message-independent rules
+// (file-wide exclusions from excludesFile, staticcheck default-disabled
+// checks, or pure path/linter exclusion rules with no text or source
+// predicate).
+//
+// Callers can use this to skip fact-less analyzers before running them
+// when all files in a package are unconditionally excluded. Matching
+// runs against the package's source filenames (not post-hoc
+// fset.Position), so diagnostics remapped via //line directives or
+// emitted with token.NoPos are assumed to belong to their source file.
+func (f *Filter) ExcludesFileForLinter(linter, filename string) bool {
+	if f == nil || filename == "" {
+		return false
+	}
+	if f.excludesFile(filename) {
+		return true
+	}
+	if _, ok := f.staticcheckDefaultDisabled[linter]; ok {
+		return true
+	}
+	rel := f.relativePath(filename)
+	for _, r := range f.rules {
+		if r.matchPathOnly(linter, rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExcludesAllFilesForLinter reports whether filenames is non-empty and
+// every file in filenames is unconditionally excluded for linter.
+func (f *Filter) ExcludesAllFilesForLinter(linter string, filenames []string) bool {
+	if f == nil || len(filenames) == 0 {
+		return false
+	}
+	for _, fn := range filenames {
+		if !f.ExcludesFileForLinter(linter, fn) {
+			return false
+		}
+	}
+	return true
 }
 
 // relativePath returns d's filename relative to the filter's basePath, or
@@ -657,6 +701,25 @@ func (r compiledRule) match(d output.Diagnostic, rel string) bool {
 
 func (r compiledRule) empty() bool {
 	return len(r.linters) == 0 && r.path == nil && r.pathExcept == nil && r.text == nil && r.source == nil
+}
+
+// matchPathOnly reports whether r unconditionally matches every
+// diagnostic from linter in rel, regardless of diagnostic message or
+// source line. Rules with text or source predicates return false.
+func (r compiledRule) matchPathOnly(linter, rel string) bool {
+	if r.empty() || r.text != nil || r.source != nil {
+		return false
+	}
+	if len(r.linters) > 0 && !matchLinterName(r.linters, linter) {
+		return false
+	}
+	if r.path != nil && !r.path.MatchString(rel) {
+		return false
+	}
+	if r.pathExcept != nil && r.pathExcept.MatchString(rel) {
+		return false
+	}
+	return true
 }
 
 // matchLinterName reports whether the diagnostic's emitting analyzer

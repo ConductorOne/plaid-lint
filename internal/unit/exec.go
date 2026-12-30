@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/gob"
 	"fmt"
+	"go/ast"
 	"go/token"
 	"go/types"
 	"os"
@@ -15,12 +16,14 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/tools/go/analysis"
 
 	"github.com/conductorone/plaid-lint/internal/config"
+	"github.com/conductorone/plaid-lint/internal/exclusion"
 	"github.com/conductorone/plaid-lint/internal/gopls/driverutil"
 	"github.com/conductorone/plaid-lint/internal/gopls/facts"
 	"github.com/conductorone/plaid-lint/internal/output"
@@ -33,8 +36,9 @@ import (
 // own analyzer name — e.g. staticcheck's SA1000 — matching the engine's
 // convention of reporting the analyzer name for family members).
 type analyzerEntry struct {
-	linter   string
-	analyzer *analysis.Analyzer
+	linter    string
+	analyzer  *analysis.Analyzer
+	factsOnly bool // execute for exported facts only; never collect diagnostics
 }
 
 // execResult is what runAnalyzers hands back to the orchestrator.
@@ -71,7 +75,7 @@ type action struct {
 // their transitive Requires closure runs as needed for results. All
 // analyzers share one facts.Set (the vet/unitchecker model: one fact
 // blob per package, fact types namespace the analyzers).
-func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []analyzerEntry) (*execResult, error) {
+func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []analyzerEntry, filter *exclusion.Filter) (*execResult, error) {
 	res := &execResult{}
 
 	// Validate the analyzer graph up front — mirrors the gopls
@@ -116,7 +120,7 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 				register(analyzerEntry{linter: req.Name, analyzer: req}, false)
 			}
 		}
-		if root {
+		if root && !e.factsOnly {
 			act.root = true
 			// Roots win the attribution: an analyzer first seen as a
 			// requirement can later be promoted to a root, and the
@@ -170,7 +174,7 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 					inputs[req] = reqActs[i].result
 				}
 			}
-			act.result, act.diags, act.err = runOne(cfg, cp, act.entry, inputs, factSet)
+			act.result, act.diags, act.err = runOne(cfg, cp, act.entry, inputs, factSet, filter)
 		})
 		return act
 	}
@@ -214,7 +218,7 @@ func runAnalyzers(ctx context.Context, cfg *Config, cp *checkedPackage, roots []
 // runOne executes a single analyzer over the package, recovering
 // panics into errors so one broken analyzer degrades to a warning
 // rather than failing the action.
-func runOne(cfg *Config, cp *checkedPackage, e analyzerEntry, inputs map[*analysis.Analyzer]any, factSet *facts.Set) (result any, diags []analysis.Diagnostic, err error) {
+func runOne(cfg *Config, cp *checkedPackage, e analyzerEntry, inputs map[*analysis.Analyzer]any, factSet *facts.Set, filter *exclusion.Filter) (result any, diags []analysis.Diagnostic, err error) {
 	a := e.analyzer
 
 	factFilter := make(map[reflect.Type]bool, len(a.FactTypes))
@@ -222,10 +226,15 @@ func runOne(cfg *Config, cp *checkedPackage, e analyzerEntry, inputs map[*analys
 		factFilter[reflect.TypeOf(f)] = true
 	}
 
+	files := cp.files
+	if a.Name == "gosec" && filter != nil {
+		files = gosecFiles(cp, filter)
+	}
+
 	pass := &analysis.Pass{
 		Analyzer:     a,
 		Fset:         cp.fset,
-		Files:        cp.files,
+		Files:        files,
 		OtherFiles:   nil,
 		IgnoredFiles: ignoredFiles(cfg, cp),
 		Pkg:          cp.pkg,
@@ -274,6 +283,41 @@ func runOne(cfg *Config, cp *checkedPackage, e analyzerEntry, inputs map[*analys
 		return nil, nil, fmt.Errorf("internal error: result type %v, declared %v", got, want)
 	}
 	return result, diags, nil
+}
+
+// gosecFiles returns the subset of cp.files gosec needs to analyze.
+// When an internal test archive contains both production .go files and
+// _test.go files and every _test.go file is unconditionally excluded
+// for gosec, skipping the _test.go ASTs avoids building SSA and running
+// taint analysis over test code whose findings would all be discarded.
+// Production files cannot reference declarations in _test.go files, so
+// interprocedural analysis over the remaining files is unaffected.
+func gosecFiles(cp *checkedPackage, filter *exclusion.Filter) []*ast.File {
+	if len(cp.files) != len(cp.goFiles) {
+		return cp.files
+	}
+	hasTest := false
+	hasNonTest := false
+	for _, fn := range cp.goFiles {
+		if strings.HasSuffix(fn, "_test.go") {
+			if !filter.ExcludesFileForLinter("gosec", fn) {
+				return cp.files
+			}
+			hasTest = true
+		} else {
+			hasNonTest = true
+		}
+	}
+	if !hasTest || !hasNonTest {
+		return cp.files
+	}
+	filtered := make([]*ast.File, 0, len(cp.files))
+	for i, fn := range cp.goFiles {
+		if !strings.HasSuffix(fn, "_test.go") {
+			filtered = append(filtered, cp.files[i])
+		}
+	}
+	return filtered
 }
 
 // ignoredFiles combines the config-declared ignored sources with the

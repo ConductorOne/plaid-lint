@@ -47,6 +47,7 @@ go_test(
         "hermetic_differential_test.go",
         "hermetic_test.go",
         "infra_error_test.go",
+        "unit_exclusion_test.go",
     ],
     embed = [":unit"],
     deps = [
