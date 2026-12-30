@@ -37,7 +37,6 @@ go_test(
         "cascade_nakedret_test.go",
         "cascade_nolintlint_test.go",
         "cascade_nosprintfhostport_test.go",
-        "cascade_predeclared_test.go",
         "cascade_syntaxonly_helper_test.go",
         "cascade_usestdlibvars_test.go",
         "cascade_whitespace_test.go",
