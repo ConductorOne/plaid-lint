@@ -29,6 +29,7 @@ exports_files(["defs.bzl"])
 label_flag(
     name = "binary",
     build_setting_default = "//cmd/plaid-lint",
+    scope = "universal",
 )
 
 # The workspace's .golangci.{yml,yaml,json}. The default sentinel
