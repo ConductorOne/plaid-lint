@@ -160,13 +160,42 @@ func wireExhaustive(cfg any) []*analysis.Analyzer {
 	if s.PackageScopeOnly {
 		_ = enumeratedpass.Analyzer.Flags.Set("p", "true")
 	}
-	if s.ExplicitExhaustiveMap || s.ExplicitExhaustiveSwitch {
+	if exhaustiveAllCheckedExplicit(s) {
 		_ = a.Flags.Set("e", "true")
+	} else {
+		_ = a.Flags.Set("e", "false")
 	}
 	if s.DefaultCaseRequired {
 		_ = a.Flags.Set("defrequire", "true")
 	}
 	return []*analysis.Analyzer{a}
+}
+
+// exhaustiveAllCheckedExplicit reports whether every enabled check element in
+// s is covered by its corresponding ExplicitExhaustive* toggle. Upstream
+// exhaustive v0.18.0 unified explicit-exhaustive-switch and
+// explicit-exhaustive-map into a single global -e flag; enabling -e when only
+// one toggle is set would silently disable checking on other enabled kinds.
+func exhaustiveAllCheckedExplicit(s *config.ExhaustiveSettings) bool {
+	checks := s.Check
+	if len(checks) == 0 {
+		checks = []string{"switch"}
+	}
+	for _, elem := range checks {
+		switch elem {
+		case "switch", "typeswitch":
+			if !s.ExplicitExhaustiveSwitch {
+				return false
+			}
+		case "map", "mapliteral":
+			if !s.ExplicitExhaustiveMap {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // wireForbidigo translates ForbidigoSettings to a fresh
